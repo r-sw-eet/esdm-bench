@@ -1,3 +1,5 @@
+Part of the ESDM generator family (spec: https://github.com/r-sw-eet/esdm-extensions); Version: v0.2.0
+
 # esdm-bench
 
 Speed benchmark for the ESDM generator family: realistic workloads, one neutral client, every
