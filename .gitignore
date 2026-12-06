@@ -3,7 +3,7 @@
 LOCKS.md
 CLAUDE.md
 handoff.md
-journal/
+/journal
 data/artifacts/
 # --- end scaffold-project ---
 # generated workloads, stack copies, run results and the build
@@ -11,3 +11,7 @@ data/workloads/
 data/stacks/
 data/results/
 target/
+
+# Private working notes, never published
+/research
+/handoff.md
