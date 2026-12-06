@@ -1,0 +1,115 @@
+# esdm-bench registry: the apps under test and how to build each target's app.
+# Paths are relative to `workspace`. A new app needs an entry here and a workload module in
+# src/apps/; a new target needs an entry under `targets`.
+workspace: ~/PhpstormProjects
+
+# The bench's own port range (1816x). The C4 runners own 1811x to 1815x.
+ports:
+  api: 18160
+  mock: 18169
+
+# Secret the bench gives the inbound webhook routes, and signs with.
+webhook_secret: bench-webhook-secret
+
+apps:
+  todo:
+    model: esdm-2-symfony/examples/todo/model
+  orders:
+    model: esdm-2-symfony/examples/orders/model
+  manufacturing:
+    model: esdm-2-symfony/examples/manufacturing/model
+  directory:
+    model: esdm-extensions/examples/0008-query-parameters/model
+  search:
+    model: esdm-extensions/examples/0009-search-index/model
+  users:
+    model: esdm-extensions/examples/0007-dynamic-consistency-boundary/model
+  trials:
+    model: esdm-extensions/examples/0006-process-manager/model
+  external-systems:
+    model: esdm-extensions/examples/0010-external-systems/model
+    wiring: esdm-extensions/examples/0010-external-systems/external-systems
+  library:
+    model: esdm-extensions/examples/library/model
+    wiring: esdm-extensions/examples/library/external-systems
+
+# `generate` runs in a fresh app dir under data/stacks/ holding esdmgen.yaml, model/ and the
+# wiring as external-systems/. Placeholders: {repo} {appdir} {generator}. `example` names the
+# folder under <repo>/examples/<app>/generated/ that `--source example` copies instead.
+targets:
+  nimbus:
+    repo: esdm-2-nimbus
+    generator: nimbus-eventsourcingdb
+    generate: [deno, run, --allow-read, --allow-write, --allow-env, --allow-run, "{repo}/src/main.ts", generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: nimbus
+  nimbus-postgres:
+    repo: esdm-2-nimbus
+    generator: nimbus-postgres
+    generate: [deno, run, --allow-read, --allow-write, --allow-env, --allow-run, "{repo}/src/main.ts", generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: nimbus-postgres
+  symfony:
+    repo: esdm-2-symfony
+    generator: symfony-patchlevel-postgres
+    options: { namespace: App }
+    generate: [php, "{repo}/bin/esdmgen", generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: symfony
+  symfony-esdb:
+    repo: esdm-2-symfony
+    generator: symfony-eventsourcingdb
+    options: { namespace: App }
+    generate: [php, "{repo}/bin/esdmgen", generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: symfony-esdb
+  python:
+    repo: esdm-2-python
+    generator: django-eventsourcing-postgres
+    env: { PYTHONPATH: "{repo}/src", PYTHONDONTWRITEBYTECODE: "1" }
+    generate: [python3, -m, esdm2python.cli, generate, "{appdir}", -t, "{generator}", -o, generated]
+    example: python
+  python-esdb:
+    repo: esdm-2-python
+    generator: django-eventsourcingdb
+    env: { PYTHONPATH: "{repo}/src", PYTHONDONTWRITEBYTECODE: "1" }
+    generate: [python3, -m, esdm2python.cli, generate, "{appdir}", -t, "{generator}", -o, generated]
+    example: python-esdb
+  # opencqrs = the opencqrs-eventsourcingdb adapter. The generator runs from the repo's compiled
+  # classes, so nothing is built or written inside that repo.
+  opencqrs:
+    repo: esdm-2-opencqrs
+    generator: opencqrs-eventsourcingdb
+    options: { basePackage: "app.{app_package}" }
+    env: { JAVA_HOME: "{home}/.jdks/jdk-21.0.12+8" }
+    generate: ["{home}/.jdks/jdk-21.0.12+8/bin/java", -cp, "{repo}/build/classes/java/main:{repo}/build/resources/main:{repo}/build/install/esdm-2-opencqrs/lib/*", io.github.rsweet.esdm2opencqrs.Main, generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
+    example: opencqrs
+    m2_overlay: true
+  opencqrs-postgres:
+    repo: esdm-2-opencqrs
+    generator: opencqrs-postgres
+    options: { basePackage: "app.{app_package}" }
+    env: { JAVA_HOME: "{home}/.jdks/jdk-21.0.12+8" }
+    generate: ["{home}/.jdks/jdk-21.0.12+8/bin/java", -cp, "{repo}/build/classes/java/main:{repo}/build/resources/main:{repo}/build/install/esdm-2-opencqrs/lib/*", io.github.rsweet.esdm2opencqrs.Main, generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
+    example: opencqrs-postgres
+    m2_overlay: true
+  rust:
+    repo: esdm-2-rust
+    generator: rust-eventsourcingdb
+    generate: ["{repo}/target/debug/esdmgen", generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
+    example: rust
+  rust-postgres:
+    repo: esdm-2-rust
+    generator: rust-postgres
+    generate: ["{repo}/target/debug/esdmgen", generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
+    example: rust-postgres
+
+# Variants: a target's generator with other options, run and reported as a target of its own.
+# The python server option (gunicorn by default) is pending in the generator; do not boot these
+# until it has landed.
+variants:
+  "python+granian":
+    base: python
+    options: { server: granian }
+  "python-esdb+granian":
+    base: python-esdb
+    options: { server: granian }
+
+# Generator bugs seen in runs. The bench records them with the results and never works around them.
+known_issues: []
