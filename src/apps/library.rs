@@ -56,11 +56,16 @@ struct Copy {
     title_ix: usize,
     site: usize,
     shelf: String,
+    subjects: Vec<&'static str>,
     status: &'static str,
     withdrawn: bool,
+    /// A copy with an open loan remains in the catalog, but can never be checked out again.
+    taken: bool,
     /// The read-side status the next check-out waits for (None: the copy is fresh).
     wait_for: Option<&'static str>,
     last_reader: Option<usize>,
+    /// The mark of the last loan's return, which brings the copy back.
+    back: Option<String>,
     /// When the copy is free again in simulated time.
     free_at: f64,
 }
@@ -71,6 +76,7 @@ struct Reader {
     name: String,
     email: String,
     card: String,
+    ready_at: f64,
     status: &'static str,
     closed: bool,
     had_fee: bool,
@@ -87,18 +93,21 @@ fn isbn(rng: &mut Rng) -> String {
 fn catalog_row(c: &Copy, titles: &[Title]) -> Value {
     let t = &titles[c.title_ix];
     let s = &SITES[c.site];
-    json!({ "id": format!("${}", c.key), "titleId": format!("${}", t.key), "title": t.title, "authors": t.authors, "genre": t.genre, "branch": s.name, "shelfMark": c.shelf, "status": c.status })
+    json!({ "id": format!("${}", c.key), "titleId": format!("${}", t.key), "title": t.title, "authors": t.authors, "subjects": c.subjects, "genre": t.genre, "branch": s.name, "lat": s.lat, "lng": s.lng, "shelfMark": c.shelf, "status": c.status })
 }
 
 /// Before a copy's next step after a loan: the loan shows as returned, then the catalog shows
 /// the copy back. Waiting on the catalog alone would pass on its stale row from before the loan.
 fn await_back(tl: &mut Timeline, at: f64, copy: &Copy, status: &str, readers: &[Reader], title: &str) {
+    let back = copy.back.clone().expect("a copy back from a loan has a return");
     let copy_id = format!("${}", copy.key);
     let prev = format!("${}", readers[copy.last_reader.expect("a copy back from a loan has a last reader")].key);
-    tl.push(at - 0.01, &copy.key, "await-returned", "", Value::Null, 0).resolve =
-        Some(Resolve::new(&format!("circulation/list-loans?copyId={copy_id}&statuses=returned"), 100, "readerId", &prev, None));
-    tl.push(at - 0.005, &copy.key, "await-shelved", "", Value::Null, 0).resolve =
-        Some(Resolve::new(&format!("circulation/search-catalog?q={}&status={status}", enc(title)), 50, "id", &copy_id, None));
+    let wait = tl.push(at - 0.01, &copy.key, "await-returned", "", Value::Null, 0);
+    wait.after = vec![back.clone()];
+    wait.resolve = Some(Resolve::new(&format!("circulation/list-loans?copyId={copy_id}&statuses=returned"), 100, "readerId", &prev, None));
+    let wait = tl.push(at - 0.005, &copy.key, "await-shelved", "", Value::Null, 0);
+    wait.after = vec![back];
+    wait.resolve = Some(Resolve::new(&format!("circulation/search-catalog?q={}&status={status}", enc(title)), 50, "id", &copy_id, None));
 }
 
 pub fn generate(scale: f64, seed: u64) -> Draft {
@@ -129,10 +138,11 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             tl.push(t + 0.2, &email_key, "register-reader", "members/register-reader", json!({ "name": format!("{first} {}", last.to_uppercase()), "email": email }), 409);
         }
         let card = format!("MS-{}", 100000 + i);
-        let mut r = Reader { key: key.clone(), email_key: email_key.clone(), name, email, card: String::new(), status: "registered", closed: false, had_fee: false };
+        let mut r = Reader { key: key.clone(), email_key: email_key.clone(), name, email, card: String::new(), ready_at: f64::INFINITY, status: "registered", closed: false, had_fee: false };
         if rng.chance(0.95) {
-            tl.push(t + 0.5, &email_key, "issue-card", "members/issue-card", json!({ "id": format!("${key}"), "cardNumber": card, "validUntil": format!("{}-{:02}-28", rng.range(2027, 2028), rng.range(1, 12)) }), 200);
+            tl.push(t + 0.5, &email_key, "issue-card", "members/issue-card", json!({ "id": format!("${key}"), "cardNumber": card, "validUntil": format!("{}-{:02}-28", rng.range(2027, 2028), rng.range(1, 12)) }), 200).mark = Some(format!("{key}-card"));
             r.card = card;
+            r.ready_at = t + 0.5;
             r.status = "active";
         }
         readers.push(r);
@@ -178,7 +188,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
         // title runs on the title's key after this, so no extra copy exists yet.
         tl.push(t + 0.001, &title.key, "await-first-copy", "", Value::Null, 0).resolve =
             Some(Resolve::new(&format!("circulation/search-catalog?q={}&branches={}", enc(&title.title), enc(s.name)), 50, "titleId", &format!("${}", title.key), Some(&copy_key)));
-        copies.push(Copy { key: copy_key, title_ix: titles.len(), site, shelf, status: "available", withdrawn: false, wait_for: Some("first"), last_reader: None, free_at: t + 3.0 });
+        copies.push(Copy { key: copy_key, title_ix: titles.len(), site, shelf, subjects: title.subjects.clone(), status: "available", withdrawn: false, taken: false, wait_for: Some("first"), last_reader: None, back: None, free_at: t + 3.0 });
         titles.push(title);
         title_at.push(t);
     }
@@ -196,7 +206,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             "branch": s.name, "lat": s.lat, "lng": s.lng, "inventoryNumber": format!("{}-{}-{:05}X{j}", s.code, tt.year, ix + 1), "shelfMark": shelf,
         }), 200)
         .capture = Some(key.clone());
-        copies.push(Copy { key, title_ix: ix, site, shelf, status: "available", withdrawn: false, wait_for: None, last_reader: None, free_at: at + 1.0 });
+        copies.push(Copy { key, title_ix: ix, site, shelf, subjects: tt.subjects.clone(), status: "available", withdrawn: false, taken: false, wait_for: None, last_reader: None, back: None, free_at: at + 1.0 });
     }
 
     // ---- loans ----------------------------------------------------------------------------------
@@ -208,18 +218,24 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
     let mut pairs = HashSet::new();
     for k in 1..=n_loans {
         let ci = rng.below(copies.len() as u64) as usize;
-        if copies[ci].withdrawn {
+        if copies[ci].withdrawn || copies[ci].taken {
             continue;
         }
-        let mut ri = rng.below(readers.len() as u64) as usize;
-        if pairs.contains(&(ci, ri)) {
-            ri = (ri + 1) % readers.len();
-            if pairs.contains(&(ci, ri)) {
-                continue;
+        let start = rng.below(readers.len() as u64) as usize;
+        let mut ri = start;
+        let mut found = false;
+        for _ in 0..readers.len() {
+            if readers[ri].status == "active" && !readers[ri].had_fee && !readers[ri].card.is_empty() && !pairs.contains(&(ci, ri)) {
+                found = true;
+                break;
             }
+            ri = (ri + 1) % readers.len();
+        }
+        if !found {
+            continue;
         }
         pairs.insert((ci, ri));
-        let at = copies[ci].free_at.max(rng.f64() * span) + 1.0;
+        let at = copies[ci].free_at.max(rng.f64() * span).max(readers[ri].ready_at) + 1.0;
         let copy_id = format!("${}", copies[ci].key);
         let reader_id = format!("${}", readers[ri].key);
         let title_text = titles[copies[ci].title_ix].title.clone();
@@ -236,8 +252,12 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
         } else {
             (format!("2099-{:02}-{:02}T17:00:00Z", 1 + k % 12, 1 + k % 28), format!("2099-{:02}-{:02}T08:00:00Z", 1 + k % 12, 1 + k % 25))
         };
+        let mut due_at = due.clone();
         // Check-out: a fresh policy copy waits until the catalog shows it, a returned copy until it is shelved.
         let c = tl.push(at, &copies[ci].key, "check-out-copy", "circulation/check-out-copy", json!({ "id": copy_id, "readerId": reader_id, "email": readers[ri].email, "dueAt": due, "remindAt": remind }), 200);
+        // Without the card the reader is not active yet, and a fee could not block them.
+        c.after = vec![format!("{}-card", readers[ri].key)];
+        c.mark = Some(format!("{loan_key}-out"));
         let timer_id = format!("{copy_id}|{reader_id}");
         let loan_query = format!("circulation/list-loans?copyId={copy_id}");
         if late || reminded_only {
@@ -251,7 +271,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
                 c.resolve = Some(Resolve::new(&format!("circulation/search-catalog?q={}&branches={}", enc(&title_text), enc(site_name)), 50, "id", &copy_id, None));
             }
             Some(status) => {
-                let _ = c;
+                c.after.extend(copies[ci].back.clone());
                 await_back(&mut tl, at, &copies[ci], status, &readers, &title_text);
             }
             None => {}
@@ -260,9 +280,13 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
         // lagging catalog still showing the old "available" would pass that wait. On the loan's
         // key, so the return cannot overtake it; after the loan shows, so the previous loan's
         // stale "on-loan" row cannot pass it either.
-        tl.push(at + 0.0005, &loan_key, "await-loan-listed", "", Value::Null, 0).resolve = Some(Resolve::new(&loan_query, 100, "readerId", &reader_id, None));
-        tl.push(at + 0.001, &loan_key, "await-on-loan", "", Value::Null, 0).resolve =
-            Some(Resolve::new(&format!("circulation/search-catalog?q={}&status=on-loan", enc(&title_text)), 50, "id", &copy_id, None));
+        // The policy mints the loan id; capture it before renewals, returns, and fee payment.
+        let listed = tl.push(at + 0.0005, &loan_key, "await-loan-listed", "", Value::Null, 0);
+        listed.after = vec![format!("{loan_key}-out")];
+        listed.resolve = Some(Resolve::new(&loan_query, 100, "readerId", &reader_id, Some(&loan_key)));
+        let on_loan = tl.push(at + 0.001, &loan_key, "await-on-loan", "", Value::Null, 0);
+        on_loan.after = vec![loan_key.clone()];
+        on_loan.resolve = Some(Resolve::new(&format!("circulation/search-catalog?q={}&status=on-loan", enc(&title_text)), 50, "id", &copy_id, None));
         if rng.chance(0.03) {
             let other = (ri + 7) % readers.len();
             tl.push(at + 0.2, &copies[ci].key, "check-out-copy", "circulation/check-out-copy", json!({ "id": copy_id, "readerId": format!("${}", readers[other].key), "email": readers[other].email, "dueAt": due, "remindAt": remind }), 409);
@@ -273,8 +297,12 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
         let mut returned = None;
         if late {
             // The timers fire at once: reminder, overdue, fee, block. Wait for each before the next step.
-            tl.push(lt, &loan_key, "return-loan", "circulation/return-loan", json!({ "id": loan_id, "returnedOn": "2026-10-12" }), 200).resolve =
-                Some(Resolve::new(&format!("{loan_query}&statuses=overdue"), 100, "readerId", &reader_id, Some(&loan_key)).witness(&timer_id));
+            // No witness here: the return must wait for the actual overdue row, or it can overtake
+            // the deadline timer and mark-loan-overdue is then rejected while "returned" (no fee).
+            let c = tl.push(lt, &loan_key, "return-loan", "circulation/return-loan", json!({ "id": loan_id, "returnedOn": "2026-10-12" }), 200);
+            c.mark = Some(format!("{loan_key}-back"));
+            c.resolve =
+                Some(Resolve::new(&format!("{loan_query}&statuses=overdue"), 100, "readerId", &reader_id, None));
             // Return first, then pay: the fee stays and the reader stays blocked until the webhook.
             fee_ix += 1;
             let fee_key = format!("fee-{fee_ix}");
@@ -282,9 +310,10 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             let pay_at = lt + rng.exp(10.0);
             let c = tl.push(pay_at, &fee_key, "webhook-fee-paid", "hooks/payments/fee-paid", body.clone(), 200);
             c.sign = Some(Sign { header: "X-Signature".into(), valid: true });
-            c.resolve = Some(Resolve::new(&format!("fines/list-fines?readerId={reader_id}&status=outstanding"), 50, "loanId", &loan_id, Some(&fee_key)));
+            c.resolve = Some(Resolve::new(&format!("fines/list-fines?readerId={reader_id}&status=outstanding"), 50, "loanId", &loan_id, Some(&fee_key)).witness(&timer_id));
             // The block policy must have run, or the unblock would find the reader still active.
             let wait = tl.push(pay_at - 0.01, &fee_key, "await-blocked", "", Value::Null, 0);
+            wait.after = vec![format!("{loan_key}-back")];
             wait.resolve = Some(Resolve::new("members/list-readers?status=blocked", 100, "id", &reader_id, None));
             if rng.chance(0.2) {
                 tl.push(pay_at + 0.5, &fee_key, "webhook-fee-paid", "hooks/payments/fee-paid", body.clone(), 200).sign = Some(Sign { header: "X-Signature".into(), valid: true });
@@ -296,21 +325,23 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             reminders += 1;
             status = "returned";
             returned = Some("2026-10-12");
-            fines_rows.push(json!({ "id": format!("${fee_key}"), "readerId": reader_id, "loanId": loan_id, "amount": 200, "status": "paid" }));
+            fines_rows.push(json!({ "id": format!("${fee_key}"), "readerId": reader_id, "loanId": loan_id, "amount": 200, "paidOn": "2026-10-14", "status": "paid" }));
             copies[ci].wait_for = Some("available");
             copies[ci].status = "available";
         } else {
-            let mut first = Some(Resolve::new(&loan_query, 100, "readerId", &reader_id, Some(&loan_key)));
+            let mut first = Some(Resolve::new(&loan_query, 100, "readerId", &reader_id, None));
             if reminded_only {
-                first = Some(Resolve::new(&format!("{loan_query}&statuses=reminded"), 100, "readerId", &reader_id, Some(&loan_key)).witness(&timer_id));
+                first = Some(Resolve::new(&format!("{loan_query}&statuses=reminded"), 100, "readerId", &reader_id, None).witness(&timer_id));
                 reminders += 1;
             }
             status = if reminded_only { "reminded" } else { "on-loan" };
             if !reminded_only {
                 let renewals = if rng.chance(0.3) { rng.range(1, 3) } else { 0 };
                 for r in 1..=renewals {
-                    let c = tl.push(lt, &loan_key, "renew-loan", "circulation/renew-loan", json!({ "id": loan_id, "dueAt": format!("2099-{:02}-{:02}T17:00:00Z", 1 + (k + r as u64) % 12, 1 + k % 28), "remindAt": format!("2099-{:02}-{:02}T08:00:00Z", 1 + (k + r as u64) % 12, 1 + k % 25) }), if r <= 2 { 200 } else { 409 });
+                    let next_due = format!("2099-{:02}-{:02}T17:00:00Z", 1 + (k + r as u64) % 12, 1 + k % 28);
+                    let c = tl.push(lt, &loan_key, "renew-loan", "circulation/renew-loan", json!({ "id": loan_id, "dueAt": next_due, "remindAt": format!("2099-{:02}-{:02}T08:00:00Z", 1 + (k + r as u64) % 12, 1 + k % 25) }), if r <= 2 { 200 } else { 409 });
                     c.resolve = first.take();
+                    if r <= 2 { due_at = next_due; }
                     lt += rng.exp(5.0);
                 }
                 if rng.chance(0.12) {
@@ -330,6 +361,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             if rng.chance(0.8) {
                 lt += rng.exp(30.0);
                 let c = tl.push(lt, &loan_key, "return-loan", "circulation/return-loan", json!({ "id": loan_id, "returnedOn": "2026-11-02" }), 200);
+                c.mark = Some(format!("{loan_key}-back"));
                 c.resolve = first.take();
                 status = "returned";
                 returned = Some("2026-11-02");
@@ -345,28 +377,25 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
                 copies[ci].wait_for = Some("on-loan");
                 if let Some(r) = first.take() {
                     // Nobody touches this loan again: wait for it anyway, so its id is known for the checks.
-                    tl.push(lt, &loan_key, "await-loan", "", Value::Null, 0).resolve = Some(r);
+                    let wait = tl.push(lt, &loan_key, "await-loan", "", Value::Null, 0);
+                    wait.after = vec![loan_key.clone()];
+                    wait.resolve = Some(r);
                 }
             }
         }
-        let mut row = json!({ "copyId": copy_id, "readerId": reader_id, "title": title_text, "status": status });
-        if let Some(h) = held_for {
-            row["heldFor"] = json!(format!("${}", readers[h].key));
-        }
+        let mut row = json!({ "id": loan_id, "copyId": copy_id, "readerId": reader_id, "title": title_text, "dueAt": super::stored_instant(&due_at), "heldFor": "", "returnedOn": "", "status": status });
         if let Some(r) = returned {
             row["returnedOn"] = json!(r);
         }
+        if let Some(h) = held_for {
+            row["heldFor"] = json!(format!("${}", readers[h].key));
+        }
         loans_rows.push(row);
         copies[ci].last_reader = Some(ri);
+        copies[ci].back = Some(format!("{loan_key}-back"));
         copies[ci].free_at = if copies[ci].status == "on-loan" { f64::INFINITY } else { lt + 2.0 };
         if copies[ci].status == "on-loan" {
-            copies[ci].withdrawn = true; // not lent again; marks it as unavailable for later loans
-        }
-    }
-    // Loans that stayed open used `withdrawn` as "taken"; undo before the withdrawals below.
-    for c in copies.iter_mut() {
-        if c.status == "on-loan" {
-            c.withdrawn = false;
+            copies[ci].taken = true; // still cataloged, but unavailable for later loans
         }
     }
 
@@ -380,7 +409,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             if let Some(s) = c.wait_for {
                 await_back(&mut tl, at, c, s, &readers, &titles[c.title_ix].title);
             }
-            tl.push(at, &c.key, "withdraw-copy", "circulation/withdraw-copy", json!({ "id": format!("${}", c.key), "reason": "damaged" }), 200);
+            tl.push(at, &c.key, "withdraw-copy", "circulation/withdraw-copy", json!({ "id": format!("${}", c.key), "reason": "damaged" }), 200).after = c.back.iter().cloned().collect();
             c.withdrawn = true;
         } else if c.status == "on-loan" && rng.chance(0.01) {
             tl.push(span * 3.0, &c.key, "withdraw-copy", "circulation/withdraw-copy", json!({ "id": format!("${}", c.key), "reason": "lost" }), 409);

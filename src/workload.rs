@@ -9,7 +9,7 @@ use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped whenever a generator changes its output for the same seed.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 7;
 
 /// The id every stack refuses as unknown: the C4 suite's fixed probe.
 pub const UNKNOWN_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -33,6 +33,12 @@ pub struct Cmd {
     pub resolve: Option<Resolve>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
+    /// A name set once this command did what the workload expects, for `after` on other keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+    /// Marks or captures this one builds on: its time limit starts behind them, and it is skipped when one is lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 /// An inbound webhook: HMAC-SHA256 of the raw body, lowercase hex (proposal 0010).
@@ -136,6 +142,8 @@ pub enum Check {
         #[serde(default = "id_key", skip_serializing_if = "is_id_key")]
         key: Vec<String>,
     },
+    /// No row of the list may have one of `values` in `field`; `why` names the rule such a row breaks.
+    Never { name: String, query: String, page_size: u32, field: String, values: Vec<String>, why: String },
     /// The outbound mock must have answered 2xx at least once for every token, and at least
     /// `min_calls` times in all.
     Mock {
@@ -162,7 +170,7 @@ fn is_id_key(k: &[String]) -> bool {
 impl Check {
     pub fn name(&self) -> &str {
         match self {
-            Check::Query { name, .. } | Check::Mock { name, .. } | Check::Events { name, .. } => name,
+            Check::Query { name, .. } | Check::Never { name, .. } | Check::Mock { name, .. } | Check::Events { name, .. } => name,
         }
     }
 }
@@ -277,6 +285,8 @@ impl Timeline {
                 sign: None,
                 resolve: None,
                 track: None,
+                mark: None,
+                after: vec![],
             },
         ));
         &mut self.items.last_mut().unwrap().2
@@ -413,6 +423,33 @@ mod tests {
             let twice: Vec<_> = by.iter().filter(|(_, s)| s.len() > 1).take(3).collect();
             assert!(twice.is_empty(), "{app}: captures with two producers, the later one can catch another row: {twice:?}");
         }
+    }
+
+    /// The first wait of a key has no predecessor there, so only `after` or a name set by the awaited
+    /// command keeps its time limit from running while that command is still queued.
+    #[test]
+    fn every_first_wait_of_a_library_key_stands_behind_an_earlier_command() {
+        let w = crate::apps::generate("library", 0.25, 1).unwrap();
+        let marks: std::collections::HashMap<&str, u64> = w.commands.iter().filter_map(|c| c.mark.as_deref().map(|m| (m, c.seq))).collect();
+        assert_eq!(marks.len(), w.commands.iter().filter(|c| c.mark.is_some()).count(), "a mark names one command");
+        let mut names = marks.clone();
+        names.extend(w.commands.iter().flat_map(|c| c.capture.iter().chain(c.resolve.iter().filter_map(|r| r.capture.as_ref())).map(|n| (n.as_str(), c.seq))));
+        let mut keys = std::collections::HashSet::new();
+        let (mut first_waits, mut returns) = (0, 0);
+        for c in &w.commands {
+            for m in &c.after {
+                assert!(names.get(m.as_str()).is_some_and(|s| *s < c.seq), "#{} {} waits for {m}, which no earlier command sets", c.seq, c.kind);
+            }
+            if keys.insert(c.key.as_str()) && c.path.is_empty() {
+                first_waits += 1;
+                assert!(!c.after.is_empty(), "#{} {} starts its key and names nothing it waits for", c.seq, c.kind);
+            }
+            if c.kind == "await-returned" {
+                returns += 1;
+                assert!(!c.after.is_empty(), "#{} waits for a return on another key", c.seq);
+            }
+        }
+        assert!(first_waits > 100 && returns > 10, "{first_waits} {returns}");
     }
 
     #[test]

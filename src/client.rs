@@ -4,10 +4,10 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Api {
     pub client: reqwest::Client,
@@ -24,6 +24,35 @@ pub struct Api {
     pub capped: AtomicBool,
     /// Captures a later match tried to set to a different value (the first value is kept).
     pub clashes: Mutex<Vec<Clash>>,
+    /// Names lost because a command got no answer in time: the app may have done it all the same.
+    unanswered: RwLock<HashSet<String>>,
+    /// What each command in flight waits for, by its number.
+    waiting: Mutex<BTreeMap<u64, Waiting>>,
+    /// What was waited for when the run was halted.
+    pub stuck: Mutex<String>,
+}
+
+/// How long a command or a query may take to answer.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub enum WaitFor {
+    /// Names that earlier commands set.
+    Names(Vec<String>),
+    /// A row on the read side.
+    Row(String),
+    Answer,
+}
+
+struct Waiting {
+    kind: String,
+    since: Instant,
+    what: WaitFor,
+}
+
+/// The app did get the request, or may have, and did not answer within the limit.
+pub fn is_unanswered(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout() && !e.is_connect())
 }
 
 /// Two matches named different rows for one capture: the row kept and the one left out.
@@ -42,12 +71,16 @@ pub struct Answer {
 
 impl Api {
     pub fn new(base: &str, secret: &str, concurrency: usize) -> Result<Api> {
+        Api::with_answer_limit(base, secret, concurrency, ANSWER_LIMIT)
+    }
+
+    pub fn with_answer_limit(base: &str, secret: &str, concurrency: usize, limit: Duration) -> Result<Api> {
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(concurrency * 2)
-            .timeout(Duration::from_secs(60))
+            .timeout(limit)
             .tcp_nodelay(true)
             .build()?;
-        Ok(Api { client, base: base.trim_end_matches('/').to_string(), secret: secret.to_string(), captures: RwLock::new(HashMap::new()), dead: Default::default(), progress: AtomicU64::new(0), halt: AtomicBool::new(false), capped: AtomicBool::new(false), clashes: Default::default() })
+        Ok(Api { client, base: base.trim_end_matches('/').to_string(), secret: secret.to_string(), captures: RwLock::new(HashMap::new()), dead: Default::default(), progress: AtomicU64::new(0), halt: AtomicBool::new(false), capped: AtomicBool::new(false), clashes: Default::default(), unanswered: Default::default(), waiting: Default::default(), stuck: Default::default() })
     }
 
     /// Set-if-absent: the first value wins. A different later value is a clash, counted and kept out.
@@ -82,6 +115,46 @@ impl Api {
 
     pub fn is_dead(&self, name: &str) -> bool {
         self.dead.read().unwrap().contains(name)
+    }
+
+    pub fn mark_unanswered(&self, name: &str) {
+        self.unanswered.write().unwrap().insert(name.to_string());
+    }
+
+    pub fn is_unanswered_name(&self, name: &str) -> bool {
+        self.unanswered.read().unwrap().contains(name)
+    }
+
+    pub fn waits_for(&self, seq: u64, kind: &str, what: WaitFor) {
+        self.waiting.lock().unwrap().insert(seq, Waiting { kind: kind.to_string(), since: Instant::now(), what });
+    }
+
+    pub fn waits_no_more(&self, seq: u64) {
+        self.waiting.lock().unwrap().remove(&seq);
+    }
+
+    /// What the commands in flight wait for: a count per sort of wait, and the one that waits longest.
+    pub fn waiting_text(&self) -> String {
+        let w = self.waiting.lock().unwrap();
+        let part = |sort: &str, fits: fn(&WaitFor) -> bool| {
+            let n = w.values().filter(|x| fits(&x.what)).count();
+            let (seq, oldest) = w.iter().filter(|(_, x)| fits(&x.what)).min_by_key(|(_, x)| x.since)?;
+            let detail = match &oldest.what {
+                WaitFor::Names(names) => names.iter().find(|n| self.lookup(n).is_none()).cloned().unwrap_or_default(),
+                WaitFor::Row(row) => row.clone(),
+                WaitFor::Answer => "its POST".into(),
+            };
+            Some(format!("{n} for {sort} (longest #{seq} {}, {} s: {detail})", oldest.kind, oldest.since.elapsed().as_secs()))
+        };
+        let parts: Vec<String> = [
+            part("an answer of the app", |x| matches!(x, WaitFor::Answer)),
+            part("a row on the read side", |x| matches!(x, WaitFor::Row(_))),
+            part("an earlier command", |x| matches!(x, WaitFor::Names(_))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() { "no command waits".into() } else { format!("waiting: {}", parts.join(", ")) }
     }
 
     pub fn tick(&self) {

@@ -26,10 +26,73 @@ pub const MALFORMED_ID: &str = "bad$.~:@ü";
 pub const CHECKS: &[&str] = &["concurrency", "narrowing", "duplicate-create", "lost-race", "health", "restart", "odd-inputs"];
 /// The family contract checks: opt-in through `--checks contract` or by name, never part of the default.
 pub const CONTRACT: &[&str] = contract::CHECKS;
+/// The apps of a run without `--app`; external-systems has the creates `duplicate-create` needs.
+pub const DEFAULT_APPS: &[&str] = &["directory", "library", "search", "external-systems"];
+/// What `--app all` means for level 2.
+pub const ALL_APPS: &[&str] = &["todo", "directory", "search", "library", "external-systems"];
+/// `contract`: the contract checks and every catalog id; `catalog`: the ids only.
+pub const GROUPS: &[&str] = &["contract", "catalog"];
+/// A retired or renamed id: its check does not run and the run does not end in 0.
+const NOT_IN_THE_CATALOG: &str = "not in esdm-extensions/blueprint/tests.json";
 const WRITERS: usize = 16;
-/// The 0004 window is 50 rows; a merge without overlap at this size means events came too fast.
+/// The 1003 window is 50 rows; a merge without overlap at this size means events came too fast.
 const WINDOW_FULL: usize = 45;
+/// The time after which a lost race on a boundary is not tried again, so its answer may name fewer than 16 tries.
+const WRITE_DEADLINE_S: f64 = 20.0;
 const QUIET: Duration = Duration::from_millis(1500);
+
+pub fn catalog_ids() -> impl Iterator<Item = &'static str> {
+    contract::catalog::CHECKS.iter().map(|c| c.id)
+}
+
+/// What the family test catalog says about its ids, and which of them this run asks for.
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    entries: BTreeMap<String, contract::catalog::Entry>,
+    proposals: Vec<String>,
+    tiers: Vec<String>,
+}
+
+impl Selection {
+    /// Without a checkout of esdm-extensions beside this one the older checks still run.
+    pub fn load(cfg: &Config, proposals: &[String], tiers: &[String]) -> Result<Selection> {
+        let entries = match contract::catalog::entries(&cfg.workspace()) {
+            Ok(e) => e,
+            Err(_) if proposals.is_empty() => BTreeMap::new(),
+            Err(e) => return Err(e),
+        };
+        if let Some(bad) = proposals.iter().find(|p| !entries.values().any(|e| &&e.proposal == p)) {
+            bail!("no test of the catalog belongs to proposal {bad}");
+        }
+        Ok(Selection { entries, proposals: proposals.to_vec(), tiers: tiers.to_vec() })
+    }
+
+    /// The black-box ids of the catalog this bench has no check for.
+    pub fn without_check(&self) -> Vec<&str> {
+        self.entries.values().filter(|e| e.is_blackbox() && !catalog_ids().any(|i| i == e.id)).map(|e| e.id.as_str()).collect()
+    }
+
+    fn wants(&self, id: &str, checks: &[String]) -> bool {
+        let named = checks.iter().any(|c| c == id || GROUPS.contains(&c.as_str()));
+        named && (self.proposals.is_empty() || self.entries.get(id).is_some_and(|e| self.proposals.contains(&e.proposal)))
+    }
+
+    /// The apps the chosen ids run on; empty when the run names something else than ids and groups.
+    pub fn apps(&self, checks: &[String]) -> Vec<String> {
+        if checks.iter().any(|c| !GROUPS.contains(&c.as_str()) && !catalog_ids().any(|i| i == c)) {
+            return vec![];
+        }
+        let chosen: Vec<_> = contract::catalog::CHECKS.iter().filter(|c| self.wants(c.id, checks)).collect();
+        let in_tier: Vec<_> = chosen.iter().copied().filter(|c| self.entries.get(c.id).is_some_and(|e| self.tiers.contains(&e.tier))).collect();
+        let mut out: Vec<String> = Vec::new();
+        for a in if in_tier.is_empty() { chosen } else { in_tier }.into_iter().flat_map(|c| c.apps) {
+            if !out.iter().any(|x| x == a) {
+                out.push(a.to_string());
+            }
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Opts {
@@ -40,6 +103,7 @@ pub struct Opts {
     pub keep: bool,
     pub source: Source,
     pub checks: Vec<String>,
+    pub selection: Selection,
     pub min_rows: usize,
     pub max_rows: usize,
     pub seed_budget: Duration,
@@ -57,6 +121,8 @@ pub struct Outcome {
     pub catches: String,
     /// PASS, FAIL or SKIP.
     pub status: String,
+    /// A skip the selection itself asks for: the tier was not asked for, or the entry names the other store kind.
+    pub outside: bool,
     pub detail: Vec<String>,
     pub secs: f64,
 }
@@ -70,6 +136,8 @@ pub struct Report {
     pub boot_s: f64,
     /// The app services and their `APP_ROLE` (see `stack::process_shape`).
     pub process_shape: String,
+    /// `--stores-in-memory`: the times of this run do not compare with those of others.
+    pub stores_in_memory: bool,
     pub total_s: f64,
     pub checks: Vec<Outcome>,
     pub error: Option<String>,
@@ -82,10 +150,63 @@ impl Report {
     pub fn verdict(&self) -> &'static str {
         if self.error.is_some() {
             "ERROR"
-        } else if self.passed() {
+        } else if !self.passed() {
+            "FAIL"
+        } else if self.checks.iter().any(|c| c.status == "PASS") {
             "PASS"
         } else {
-            "FAIL"
+            "SKIP"
+        }
+    }
+}
+
+/// One run over all its apps, counted per check name: failed once is failed, skipped means it ran nowhere.
+pub struct Tally {
+    pub passed: Vec<String>,
+    pub failed: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    /// Selected, but without a result on any app.
+    pub unrun: Vec<String>,
+    pub runs: [usize; 3],
+    broken: bool,
+}
+
+impl Tally {
+    /// `asked`: the checks the caller named, none for the default set.
+    pub fn of(reports: &[Report], asked: &[String]) -> Tally {
+        let mut t = Tally { passed: vec![], failed: vec![], skipped: vec![], unrun: vec![], runs: [0; 3], broken: reports.iter().any(|r| r.error.is_some()) };
+        let mut by_name: BTreeMap<&str, Vec<&Outcome>> = BTreeMap::new();
+        for c in reports.iter().flat_map(|r| &r.checks) {
+            by_name.entry(&c.name).or_default().push(c);
+            t.runs[match c.status.as_str() { "PASS" => 0, "SKIP" => 2, _ => 1 }] += 1;
+        }
+        for (name, l) in &by_name {
+            if l.iter().any(|c| c.status != "PASS" && c.status != "SKIP") {
+                t.failed.push(name.to_string());
+            } else if l.iter().any(|c| c.status == "PASS") {
+                t.passed.push(name.to_string());
+            } else {
+                t.skipped.push((name.to_string(), l[0].detail.first().cloned().unwrap_or_default()));
+                if asked.iter().any(|a| a == name || reported_as(a).contains(name)) || l.iter().any(|c| !c.outside) {
+                    t.unrun.push(name.to_string());
+                }
+            }
+        }
+        // A level 2 check reports under names of its own, and always reports.
+        let has_result = |a: &str| by_name.contains_key(a) || CHECKS.contains(&a) || contract::catalog::NAMED.iter().any(|n| n.0 == a && by_name.contains_key(n.1));
+        t.unrun.extend(asked.iter().filter(|a| !GROUPS.contains(&a.as_str()) && !has_result(a)).cloned());
+        t
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        if self.broken {
+            2
+        } else if !self.failed.is_empty() {
+            1
+        } else if !self.unrun.is_empty() || self.passed.is_empty() {
+            3
+        } else {
+            0
         }
     }
 }
@@ -100,6 +221,7 @@ pub async fn run(cfg: &Config, o: &Opts) -> Result<Report> {
         app: o.app.clone(),
         target: o.target.clone(),
         started: chrono::Local::now().to_rfc3339(),
+        stores_in_memory: stack::stores_in_memory(),
         ..Default::default()
     };
     println!("  [{}/{}] prepare", o.app, o.target);
@@ -139,6 +261,7 @@ async fn run_stack(cfg: &Config, o: &Opts, st: &Stack, env: &BTreeMap<String, St
     let api = Arc::new(Api::new(&base, &cfg.webhook_secret, WRITERS * 2)?);
     println!("  [{}/{}] boot", o.app, o.target);
     let t = Instant::now();
+    stack::track(st);
     stack::compose(st, &["up", "-d"], false)?;
     if let Err(e) = stack::wait_ready(&api.client, &base, o.boot_timeout).await {
         let logs = stack::compose(st, &["logs", "--tail", "40"], false).unwrap_or_default();
@@ -158,7 +281,7 @@ async fn run_stack(cfg: &Config, o: &Opts, st: &Stack, env: &BTreeMap<String, St
         println!("  [{}/{}] check: concurrent writers", o.app, o.target);
         let mut out = match &plan {
             Some(p) => concurrency(&api, p, mock_state.as_ref()).await,
-            None => skip("no concurrency plan for this app (todo, directory, search and library have one)"),
+            None => unfit("no concurrency plan for this app (todo, directory, search and library have one)"),
         };
         out.name = "concurrent-writers".into();
         out.catches = "events committed out of feed order (a feed skips them), lost projections, lost or doubled events, double process-manager dispatch".into();
@@ -171,7 +294,7 @@ async fn run_stack(cfg: &Config, o: &Opts, st: &Stack, env: &BTreeMap<String, St
         println!("  [{}/{}] check: search narrowing", o.app, o.target);
         let mut out = match &plan {
             Some(p) if p.narrow.is_some() => narrowing(&api, p, &stores, o).await,
-            _ => skip("no searched read model planned for this app"),
+            _ => unfit("no searched read model planned for this app"),
         };
         out.name = "search-narrowing".into();
         out.catches = "a selective search or lookup that reads the whole read model".into();
@@ -202,7 +325,7 @@ async fn run_stack(cfg: &Config, o: &Opts, st: &Stack, env: &BTreeMap<String, St
         println!("  [{}/{}] check: lost-race answers", o.app, o.target);
         let mut out = match &plan {
             Some(p) => lost_race(&api, p).await,
-            None => skip("no contended mutate planned for this app (todo, directory, search and library have one)"),
+            None => unfit("no contended mutate planned for this app (todo, directory, search and library have one)"),
         };
         out.name = "lost-race-answer".into();
         out.catches = "a contended mutate that answers 500, an unknown 409 code, or CONCURRENCY_CONFLICT without the contract message".into();
@@ -241,11 +364,17 @@ async fn run_stack(cfg: &Config, o: &Opts, st: &Stack, env: &BTreeMap<String, St
         rep.checks.push(out);
     }
     // The contract checks come last: each starts from a fresh stack and leaves the stores changed.
-    for name in contract::CHECKS.iter().filter(|c| wants(c)) {
+    let model = cfg.app(&o.app).ok().map(|a| cfg.workspace().join(&a.model));
+    let context = || contract::Ctx { api: &api, st, base: &base, app: &o.app, mock: mock_state.as_ref(), boot_timeout: o.boot_timeout, model: model.clone() };
+    let group = if wants("contract") && o.selection.proposals.is_empty() { contract::group(&o.app) } else { vec![] };
+    let older: Vec<&&str> = contract::CHECKS.iter().filter(|c| wants(c) || group.contains(*c)).collect();
+    // The catalog runs on the stack as it was booted, so it goes first unless a level 2 check used it.
+    let untouched = !o.checks.iter().any(|c| CHECKS.contains(&c.as_str()));
+    run_catalog(cfg, o, context(), untouched, rep).await?;
+    for name in older {
         let t = Instant::now();
         println!("  [{}/{}] contract check: {name}", o.app, o.target);
-        let model = cfg.app(&o.app).ok().map(|a| cfg.workspace().join(&a.model));
-        let cx = contract::Ctx { api: &api, st, base: &base, app: &o.app, mock: mock_state.as_ref(), boot_timeout: o.boot_timeout, model };
+        let cx = context();
         let mut out = contract::run(name, &cx).await;
         let (rule, catches) = contract::describe(name);
         out.name = name.to_string();
@@ -261,11 +390,63 @@ async fn run_stack(cfg: &Config, o: &Opts, st: &Stack, env: &BTreeMap<String, St
     Ok(())
 }
 
+async fn run_catalog(cfg: &Config, o: &Opts, cx: contract::Ctx<'_>, untouched: bool, rep: &mut Report) -> Result<()> {
+    let chosen: Vec<&contract::catalog::Check> = contract::catalog::CHECKS.iter().filter(|c| o.selection.wants(c.id, &o.checks)).filter(|c| c.apps.contains(&o.app.as_str()) || o.checks.iter().any(|x| x == c.id)).collect();
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    let lab = contract::catalog::Lab::new(cx, &o.target, cfg.workspace())?;
+    if untouched {
+        lab.just_booted();
+    }
+    for c in chosen {
+        let Some(e) = o.selection.entries.get(c.id) else {
+            let out = Outcome { name: c.id.to_string(), ..skip(NOT_IN_THE_CATALOG) };
+            print_outcome(&out);
+            rep.checks.push(out);
+            continue;
+        };
+        let t = Instant::now();
+        println!("  [{}/{}] {}", o.app, o.target, c.id);
+        let mut out = if !c.apps.contains(&o.app.as_str()) {
+            skip(&format!("runs with --app {}", c.apps.join(",")))
+        } else if !o.selection.tiers.contains(&e.tier) {
+            Outcome { outside: true, ..skip(&format!("tier {}, not among --tier {}", e.tier, o.selection.tiers.join(","))) }
+        } else {
+            contract::catalog::run(c, e, &lab).await
+        };
+        out.name = c.id.to_string();
+        out.rule = format!("{} ({})", e.reference, e.proposal);
+        out.catches = e.then.clone();
+        out.secs = r3(t.elapsed().as_secs_f64());
+        print_outcome(&out);
+        rep.checks.push(out);
+    }
+    Ok(())
+}
+
 fn skip(why: &str) -> Outcome {
     Outcome {
         status: "SKIP".into(),
         detail: vec![why.into()],
         ..Default::default()
+    }
+}
+
+/// The app has nothing a level 2 check could test; only a check asked for by name must run somewhere.
+fn unfit(why: &str) -> Outcome {
+    Outcome { outside: true, ..skip(why) }
+}
+
+/// The names a level 2 check reports under.
+fn reported_as(check: &str) -> &[&str] {
+    match check {
+        "concurrency" => &["concurrent-writers"],
+        "narrowing" => &["search-narrowing", "read-model-indexes"],
+        "lost-race" => &["lost-race-answer"],
+        "health" => &["subscription-health"],
+        "restart" => &["restart-without-replay"],
+        _ => &[],
     }
 }
 
@@ -289,7 +470,7 @@ fn print_outcome(o: &Outcome) {
 
 // ---------------------------------------------------------------- commands
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Sent {
     path: String,
     body: Value,
@@ -297,6 +478,7 @@ struct Sent {
     id: Option<String>,
     raw: String,
     answer: Value,
+    secs: f64,
 }
 
 impl Sent {
@@ -359,6 +541,7 @@ async fn fire(api: &Api, path: &str, body: &Value) -> Sent {
                     id: a.body.get("id").and_then(Value::as_str).map(String::from),
                     raw: brief(&a.raw, 300),
                     answer: a.body,
+                    ..Default::default()
                 }
             }
             Err(e) => {
@@ -368,7 +551,7 @@ async fn fire(api: &Api, path: &str, body: &Value) -> Sent {
                     status: 0,
                     id: None,
                     raw: format!("{e:#}"),
-                    answer: Value::Null,
+                    ..Default::default()
                 }
             }
         }
@@ -395,7 +578,7 @@ async fn fire_all(api: &Arc<Api>, cmds: Vec<(String, Value)>) -> Vec<Sent> {
             status: 0,
             id: None,
             raw: e.to_string(),
-            answer: Value::Null,
+            ..Default::default()
         }));
     }
     out
@@ -1164,7 +1347,7 @@ async fn library_concurrency(api: &Arc<Api>, feed: &Arc<Mutex<Feed>>, l: &mut Le
         for k in 0..16 {
             cmds.push((
                 "circulation/renew-loan".to_string(),
-                json!({ "id": id, "dueAt": format!("2099-0{}-{:02}T17:00:00Z", 4 + li, k + 1), "remindAt": format!("2099-0{}-01T08:00:00Z", 4 + li) }),
+                json!({ "id": id, "dueAt": format!("2099-0{}-{:02}T17:00:00.000Z", 4 + li, k + 1), "remindAt": format!("2099-0{}-01T08:00:00Z", 4 + li) }),
             ));
         }
     }
@@ -1804,7 +1987,7 @@ fn row_fields(rule: &str) -> Vec<String> {
 
 fn indexes(stores: &Stores, m: &ModelInfo) -> Outcome {
     if m.lookups.is_empty() {
-        return skip("no query constraint filters on a read-model field");
+        return unfit("no query constraint filters on a read-model field");
     }
     let mut problems = Vec::new();
     let mut info = Vec::new();
@@ -1890,9 +2073,10 @@ async fn burst(api: &Arc<Api>, cmds: Vec<(String, Value)>) -> Vec<Sent> {
         handles.push(tokio::spawn(async move {
             gate.wait().await;
             let text = body.to_string();
+            let t = Instant::now();
             match api.post(&path, &text, None).await {
-                Ok(a) => Sent { id: a.body.get("id").and_then(Value::as_str).map(String::from), raw: brief(&a.raw, 300), status: a.status, answer: a.body, path, body },
-                Err(e) => Sent { status: 0, id: None, raw: format!("{e:#}"), answer: Value::Null, path, body },
+                Ok(a) => Sent { id: a.body.get("id").and_then(Value::as_str).map(String::from), raw: brief(&a.raw, 300), status: a.status, answer: a.body, path, body, secs: t.elapsed().as_secs_f64() },
+                Err(e) => Sent { status: 0, id: None, raw: format!("{e:#}"), path, body, ..Default::default() },
             }
         }));
     }
@@ -1961,7 +2145,7 @@ async fn duplicate_create(api: &Arc<Api>) -> Outcome {
         }
     }
     if creates.is_empty() {
-        return skip("no create takes a caller-assigned id in this app (external-systems has two)");
+        return unfit("no create takes a caller-assigned id in this app (external-systems has two)");
     }
     let stamp = chrono::Local::now().format("%H%M%S").to_string();
     let mut problems = Vec::new();
@@ -2004,6 +2188,11 @@ async fn duplicate_create(api: &Arc<Api>) -> Outcome {
     verdict(problems, info)
 }
 
+/// How often a write that lost its race on a boundary was tried, from its message.
+fn boundary_tries(cmd: &str, message: &str) -> Option<u32> {
+    message.strip_prefix(cmd)?.strip_prefix(" lost ")?.split_once(" concurrent writes on ")?.0.parse().ok()
+}
+
 /// The answer a contended write may give under 1002 section 5: a 2xx, a domain refusal, or a
 /// lost race with the contract's code and message.
 fn race_answer(cmd: &str, s: &Sent) -> Result<&'static str, String> {
@@ -2019,7 +2208,7 @@ fn race_answer(cmd: &str, s: &Sent) -> Result<&'static str, String> {
     match code {
         "ILLEGAL_TRANSITION" | "GUARD_VIOLATION" | "INVARIANT_VIOLATION" => Ok("domain refusal"),
         "CONCURRENCY_CONFLICT" if msg == format!("{cmd} lost 3 concurrent writes") => Ok("lost race"),
-        "CONCURRENT_WRITE" if msg.starts_with(&format!("{cmd} lost 3 concurrent writes on ")) => Ok("lost race"),
+        "CONCURRENT_WRITE" if boundary_tries(cmd, msg).is_some_and(|n| n == 16 || (n < 16 && s.secs >= WRITE_DEADLINE_S)) => Ok("lost race"),
         _ => Err(format!("409 {}", s.raw)),
     }
 }
@@ -2529,6 +2718,53 @@ async fn odd_inputs(api: &Arc<Api>, plan: Option<&Plan>, stores: &Stores) -> Out
 mod tests {
     use super::*;
 
+    fn report(app: &str, checks: &[(&str, &str, bool)]) -> Report {
+        let checks = checks.iter().map(|(n, s, outside)| Outcome { name: n.to_string(), status: s.to_string(), outside: *outside, ..Default::default() }).collect();
+        Report { app: app.into(), checks, ..Default::default() }
+    }
+
+    fn code(reports: &[Report], asked: &[&str]) -> i32 {
+        Tally::of(reports, &asked.iter().map(|a| a.to_string()).collect::<Vec<_>>()).exit_code()
+    }
+
+    #[test]
+    fn only_a_run_whose_selected_checks_all_ran_and_passed_exits_0() {
+        let pass = || report("todo", &[("a", "PASS", false)]);
+        assert_eq!(code(&[pass()], &["catalog"]), 0);
+        assert_eq!(code(&[pass(), report("library", &[("a", "FAIL", false)])], &["catalog"]), 1);
+        assert_eq!(code(&[pass(), report("library", &[("b", "SKIP", false)])], &["catalog"]), 3);
+        assert_eq!(code(&[pass(), report("library", &[("a", "SKIP", false)])], &["a"]), 0);
+        assert_eq!(code(&[pass(), report("library", &[("b", "SKIP", true)])], &["catalog"]), 0);
+        assert_eq!(code(&[pass(), report("library", &[("b", "SKIP", true)])], &["a", "b"]), 3);
+        assert_eq!(code(&[pass()], &["a", "b"]), 3);
+        assert_eq!(code(&[report("todo", &[("concurrent-writers", "PASS", false)])], &["concurrency"]), 0);
+        // The default set names nothing: a check no app of the run fits is skipped, a named one has to run.
+        let todo = || report("todo", &[("subscription-health", "PASS", false), ("duplicate-create", "SKIP", true), ("search-narrowing", "SKIP", true)]);
+        assert_eq!(code(&[todo()], &[]), 0);
+        assert_eq!(code(&[todo()], &["duplicate-create"]), 3);
+        assert_eq!(code(&[todo()], &["health", "narrowing"]), 3);
+        assert_eq!(code(&[todo(), report("external-systems", &[("duplicate-create", "PASS", false)])], &["duplicate-create"]), 0);
+        assert_eq!(code(&[report("todo", &[])], &["catalog"]), 3);
+        assert_eq!(code(&[], &["catalog"]), 3);
+        let broken = Report { error: Some("boot".into()), ..Default::default() };
+        assert_eq!(code(&[pass(), broken], &["catalog"]), 2);
+    }
+
+    #[test]
+    fn an_id_the_catalog_does_not_have_stops_no_other_check() {
+        let retired = Outcome { name: "old".into(), ..skip(NOT_IN_THE_CATALOG) };
+        let mut r = report("todo", &[("a", "PASS", false)]);
+        r.checks.push(retired);
+        let t = Tally::of(&[r], &["catalog".into()]);
+        assert_eq!((t.passed.len(), t.unrun.clone(), t.exit_code()), (1, vec!["old".to_string()], 3));
+    }
+
+    #[test]
+    fn a_check_on_several_apps_counts_once() {
+        let t = Tally::of(&[report("todo", &[("a", "PASS", false), ("b", "SKIP", true)]), report("feel", &[("a", "FAIL", false)])], &["catalog".into()]);
+        assert_eq!((t.passed.len(), t.failed.len(), t.skipped.len(), t.runs), (0, 1, 1, [1, 1, 1]));
+    }
+
     fn row(id: u64, agg: &str, ev: &str) -> Value {
         json!({ "id": id.to_string(), "aggregate": "t", "aggregate_id": agg, "playhead": null, "event": ev, "payload": { "id": agg } })
     }
@@ -2566,7 +2802,7 @@ mod tests {
     }
 
     fn answer(status: u16, body: Value) -> Sent {
-        Sent { path: "tasks/rename-task".into(), body: json!({}), status, id: None, raw: body.to_string(), answer: body }
+        Sent { path: "tasks/rename-task".into(), body: json!({}), status, id: None, raw: body.to_string(), answer: body, ..Default::default() }
     }
 
     #[test]
@@ -2584,8 +2820,11 @@ mod tests {
         assert_eq!(race_answer("rename-task", &answer(409, lost)), Ok("lost race"));
         let refusal = json!({ "error": "CONFLICT", "message": "x", "details": { "errorCode": "ILLEGAL_TRANSITION" } });
         assert_eq!(race_answer("rename-task", &answer(409, refusal)), Ok("domain refusal"));
-        let boundary = json!({ "error": "CONFLICT", "message": "renew-loan lost 3 concurrent writes on at-most-two-renewals", "details": { "errorCode": "CONCURRENT_WRITE" } });
+        let boundary = json!({ "error": "CONFLICT", "message": "renew-loan lost 16 concurrent writes on at-most-two-renewals", "details": { "errorCode": "CONCURRENT_WRITE" } });
         assert_eq!(race_answer("renew-loan", &answer(409, boundary)), Ok("lost race"));
+        let early = json!({ "error": "CONFLICT", "message": "renew-loan lost 3 concurrent writes on at-most-two-renewals", "details": { "errorCode": "CONCURRENT_WRITE" } });
+        assert!(race_answer("renew-loan", &answer(409, early.clone())).is_err());
+        assert_eq!(race_answer("renew-loan", &Sent { secs: 20.1, ..answer(409, early) }), Ok("lost race"));
         let wrong_message = json!({ "error": "CONFLICT", "message": "conflict", "details": { "errorCode": "CONCURRENCY_CONFLICT" } });
         assert!(race_answer("rename-task", &answer(409, wrong_message)).is_err());
         assert!(race_answer("rename-task", &answer(500, json!({}))).is_err());

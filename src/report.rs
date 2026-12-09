@@ -376,8 +376,16 @@ fn render_page(runs: &[RunResult], label: &str, planned_repeats: Option<u32>) ->
         if missing > 0 { format!(" · {missing} planned repeats not run") } else { String::new() },
         m.map(|m| format!("<p class=\"muted\">{} · {} CPUs · {:.0} GiB RAM · kernel {}</p>", esc(&m.cpu_model), m.cpus, m.mem_total_gib, esc(&m.kernel))).unwrap_or_default()
     );
+    let in_memory = runs.iter().filter(|r| r.stores_in_memory).count();
+    if in_memory > 0 {
+        let _ = write!(body, "<p class=\"warn\">{in_memory} of {} runs had the data of their stores in memory (<code>--stores-in-memory</code>). Their speeds do not compare with runs on a disk.</p>", runs.len());
+    }
+    let power = runs.iter().filter(|r| !r.power_warnings.is_empty()).count();
+    if power > 0 {
+        let _ = write!(body, "<p class=\"warn\">{power} of {} runs were on battery, or the power state changed during them. Their speeds do not compare with runs on mains power.</p>", runs.len());
+    }
     if noisy > 0 {
-        body.push_str("<p class=\"warn\">Some runs started while the resource check did not say GO. Their numbers are marked <span class=\"tag noisy\">noisy</span>; compare them with care.</p>");
+        body.push_str("<p class=\"warn\">Some runs started while the resource check did not say GO, or were not on steady mains power. Their numbers are marked <span class=\"tag noisy\">noisy</span>; compare them with care.</p>");
     }
     if missing > 0 {
         let _ = write!(body, "<p class=\"warn\">Incomplete result set: {missing} planned repeats have no result (the matrix was interrupted, or a run did not start). An app counts as passed only when every planned repeat ran and passed, so such cells show passed/planned (<span class=\"part\">2/3</span>) and do not count.</p>");
@@ -413,7 +421,7 @@ fn render_page(runs: &[RunResult], label: &str, planned_repeats: Option<u32>) ->
         let wrows: Vec<TRow> = rows
             .iter()
             .map(|r| {
-                let unexpected: u64 = r.runs.iter().filter(|x| good(x)).map(|x| x.write.unexpected + x.write.errors + x.write.await_timeouts + x.read.unexpected + x.read.errors + x.mixed.as_ref().map_or(0, |m| m.read_unexpected + m.read_errors + m.write_unexpected + m.write_errors + m.await_timeouts)).sum();
+                let unexpected: u64 = r.runs.iter().filter(|x| good(x)).map(|x| x.write.unexpected + x.write.errors + x.write.unanswered + x.write.await_timeouts + x.read.unexpected + x.read.errors + x.mixed.as_ref().map_or(0, |m| m.read_unexpected + m.read_errors + m.write_unexpected + m.write_errors + m.write_unanswered + m.await_timeouts)).sum();
                 let any_good = r.runs.iter().any(|x| good(x));
                 TRow {
                     fail: !any_good,
@@ -553,19 +561,22 @@ fn details(r: &RunResult) -> String {
     for n in &r.notes {
         let _ = write!(s, "<p class=\"noisy-text\">Generator issue: {}</p>", esc(n));
     }
+    for n in &r.power_warnings {
+        let _ = write!(s, "<p class=\"noisy-text\">Power: {}</p>", esc(n));
+    }
     let m = &r.machine_before;
     let psi: Vec<String> = m.psi.iter().map(|(k, v)| format!("{k} {:.2}/{:.2}", v[0], v[1])).collect();
     let _ = write!(
         s,
-        "<p class=\"small\">Source {} · machine before: load {:.2} {:.2} {:.2}, {:.1} GiB free RAM, swap {:.1} GiB, disk {} GB free, {} containers, verdict {} {} · PSI avg10/avg60: {}</p>",
+        "<p class=\"small\">Source {} · machine before: load {:.2} {:.2} {:.2}, {:.1} GiB free RAM, swap {:.1} GiB, disk {} GB free, {} containers, power {}, verdict {} {} · PSI avg10/avg60: {}</p>",
         esc(&r.source),
-        m.load[0], m.load[1], m.load[2], m.mem_available_gib, m.swap_used_gib, m.disk_free_gb, m.running_containers, esc(&m.verdict), esc(&m.verdict_reasons), esc(&psi.join(", "))
+        m.load[0], m.load[1], m.load[2], m.mem_available_gib, m.swap_used_gib, m.disk_free_gb, m.running_containers, esc(&m.power.to_string()), esc(&m.verdict), esc(&m.verdict_reasons), esc(&psi.join(", "))
     );
     let w = &r.write;
     let _ = write!(
         s,
-        "<p class=\"small\">Write: {} commands in {:.2} s ({:.1}/s) · {} ok, {} refused as expected, {} unexpected, {} errors, {} awaits (p95 {:.0} ms), {} await timeouts, {} conflict retries · statuses {}</p>",
-        w.commands, w.wall_s, w.per_s, w.ok, w.expected_refusals, w.unexpected, w.errors, w.awaits, w.await_wait.p95_ms, w.await_timeouts, w.conflict_retries,
+        "<p class=\"small\">Write: {} commands in {:.2} s ({:.1}/s) · {} ok, {} refused as expected, {} unexpected, {} errors, {} without an answer in time ({} skipped behind them), {} awaits (p95 {:.0} ms), {} await timeouts, {} conflict retries · statuses {}</p>",
+        w.commands, w.wall_s, w.per_s, w.ok, w.expected_refusals, w.unexpected, w.errors, w.unanswered, w.skipped_behind_unanswered, w.awaits, w.await_wait.p95_ms, w.await_timeouts, w.conflict_retries,
         esc(&w.status_counts.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "))
     );
     if let Some(d) = &r.drain {
@@ -601,7 +612,7 @@ fn details(r: &RunResult) -> String {
             s,
             "<p class=\"small\">Mixed {} at {}: {} reads ({:.1}/s, p95 {:.1} ms), {} writes ({:.1}/s, p95 {:.1} ms) in {:.2} s · {} read and {} write unexpected, {} await timeouts · freshness {} of {} seen, p95 {:.0} ms</p>",
             esc(&m.mix), m.concurrency, m.reads, m.read_per_s, m.read_latency.p95_ms, m.writes, m.write_per_s, m.write_latency.p95_ms, m.wall_s,
-            m.read_unexpected + m.read_errors, m.write_unexpected + m.write_errors, m.await_timeouts, m.freshness.observed, m.freshness.tracked, m.freshness.lag.p95_ms
+            m.read_unexpected + m.read_errors, m.write_unexpected + m.write_errors + m.write_unanswered, m.await_timeouts, m.freshness.observed, m.freshness.tracked, m.freshness.lag.p95_ms
         );
     }
     s.push_str(&kind_table("Write latency per command", &w.by_kind, &format!("{}-{}-{}-wk", r.app, r.target, r.repeat)));

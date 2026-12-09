@@ -62,6 +62,12 @@ pub fn money(rng: &mut Rng, median: f64, spread: f64) -> f64 {
     (v * 100.0).round().max(1.0) / 100.0
 }
 
+/// A date-time of a command as the app stores and answers it: UTC with milliseconds (blueprint R10-10).
+fn stored_instant(sent: &str) -> String {
+    let t = chrono::DateTime::parse_from_rfc3339(sent).expect("a workload sends RFC 3339");
+    t.to_utc().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
 /// Reads that show a mixed-phase write has reached the read side, per write kind. Only
 /// external-systems has none: it has no read side, its write-to-effect lag is the outbound lag.
 pub fn probes(app: &str) -> Vec<crate::workload::Probe> {
@@ -98,6 +104,9 @@ pub fn probes(app: &str) -> Vec<crate::workload::Probe> {
         _ => vec![],
     }
 }
+
+#[cfg(test)]
+mod door;
 
 #[cfg(test)]
 mod probe_tests {

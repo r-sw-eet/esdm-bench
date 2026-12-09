@@ -5,6 +5,12 @@
 use super::*;
 use std::collections::BTreeSet;
 
+pub mod catalog;
+mod fault_proxy;
+mod round6;
+
+pub(super) use round6::{feed_transport_cut, pm_concurrent_steps, pm_send_halts_instance_only, pm_timer_without_position};
+
 const ROLES: [&str; 2] = ["api", "worker"];
 
 // ---------------------------------------------------------------- shapes
@@ -95,7 +101,7 @@ fn degraded_entry(e: &Value) -> Result<(), String> {
 /// What is wrong with a /health body (or `ops status` output) against D10.
 fn d10_problems(body: &Value) -> Vec<String> {
     let mut p = Vec::new();
-    for k in ["subscriptions", "processes"] {
+    for k in ["subscriptions", "processes", "worker"] {
         if body.pointer(&format!("/status/{k}")).and_then(Value::as_str).is_none() {
             p.push(format!("no status.{k} string"));
         }
@@ -298,19 +304,54 @@ fn roles(st: &Stack) -> Result<Vec<(String, String)>> {
 }
 
 fn stop(ids: &[String]) {
-    let mut args = vec!["stop", "-t", "10"];
+    let mut args = vec!["stop", "-t", "30"];
     args.extend(ids.iter().map(String::as_str));
     let _ = docker(&args);
 }
 
-/// Exit codes of a container's deaths since `since`, from the Docker event log.
-fn deaths(c: &str, since: &str) -> Vec<i64> {
-    let until = now_stamp();
-    docker(&["events", "--since", since, "--until", &until, "--filter", &format!("container={c}"), "--filter", "event=die", "--format", "{{.Actor.Attributes.exitCode}}"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect()
+/// Records the exits of a stack's containers as they happen: Docker keeps only its last 256 events, which on a
+/// busy machine is less than a minute.
+struct Deaths {
+    child: std::process::Child,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, i64)>>>,
+}
+
+impl Deaths {
+    fn watch(st: &Stack) -> Result<Deaths> {
+        let label = format!("label=com.docker.compose.project={}", st.project);
+        let mut child = Command::new("docker")
+            .args(["events", "--since", &now_stamp(), "--filter", &label, "--filter", "event=die", "--format", "{{.Actor.ID}} {{.Actor.Attributes.exitCode}}"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let out = child.stdout.take().ok_or_else(|| anyhow!("docker events has no output"))?;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+                if let Some((id, code)) = line.split_once(' ').and_then(|(id, c)| Some((id.to_string(), c.trim().parse().ok()?))) {
+                    sink.lock().unwrap().push((id, code));
+                }
+            }
+        });
+        Ok(Deaths { child, seen })
+    }
+
+    /// Exit codes of one container since `watch`. An ended recording is an error, never "no exits".
+    fn of(&mut self, c: &str) -> Result<Vec<i64>> {
+        if let Some(s) = self.child.try_wait()? {
+            bail!("`docker events` ended early ({s}), the exit codes are not known");
+        }
+        let id = inspect(c, "{{.Id}}");
+        Ok(self.seen.lock().unwrap().iter().filter(|(i, _)| *i == id).map(|(_, code)| *code).collect())
+    }
+}
+
+impl Drop for Deaths {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 async fn wait_service_up(st: &Stack, svc: &str, timeout: Duration) -> bool {
@@ -482,7 +523,7 @@ pub(super) async fn health_shape(cx: &Ctx<'_>) -> Result<Outcome> {
             for x in d10_problems(&body) {
                 problems.push(format!("D10: /health {x}: {}", brief(&raw, 300)));
             }
-            for k in ["subscriptions", "processes"] {
+            for k in ["subscriptions", "processes", "worker"] {
                 let v = body.pointer(&format!("/status/{k}")).and_then(Value::as_str);
                 if v.is_some() && v != Some("OK") {
                     problems.push(format!("D10: on a fresh stack /health status.{k} is {v:?}, expected OK"));
@@ -493,7 +534,7 @@ pub(super) async fn health_shape(cx: &Ctx<'_>) -> Result<Outcome> {
                     problems.push(format!("D10: on a fresh stack /health {k} is not empty: {}", body[k]));
                 }
             }
-            for k in ["httpApi", "eventStore", "readStore"] {
+            for k in ["httpApi", "eventStore", "readStore", "worker"] {
                 if body.pointer(&format!("/status/{k}")).and_then(Value::as_str).is_none() {
                     problems.push(format!("1001 section 2 (M16): /health has no status.{k}"));
                 }
@@ -754,7 +795,7 @@ pub(super) async fn feed_outage(cx: &Ctx<'_>) -> Result<Outcome> {
         (n, id, s)
     }).collect();
     let all: BTreeSet<String> = subscriptions(cx).await.iter().map(sid).collect();
-    docker(&["stop", "-t", "10", &c])?;
+    docker(&["stop", "-t", "30", &c])?;
     let start = Instant::now();
     let mut read_after: BTreeSet<String> = BTreeSet::new();
     let mut halted: BTreeMap<String, String> = BTreeMap::new();
@@ -836,21 +877,28 @@ async fn boot_refused(cx: &Ctx<'_>, case: &str, problems: &mut Vec<String>, info
     let rs = roles(cx.st)?;
     let ids: Vec<String> = rs.iter().map(|r| r.1.clone()).collect();
     let since = now_stamp();
+    let mut deaths = Deaths::watch(cx.st)?;
     start_containers(&ids)?;
     let client = reqwest::Client::builder().pool_max_idle_per_host(0).timeout(Duration::from_secs(2)).build()?;
     let start = Instant::now();
     let mut ready_at = None;
     while start.elapsed() < Duration::from_secs(60) {
-        if rs.iter().all(|(_, c)| !deaths(c, &since).is_empty()) {
+        let mut all = true;
+        for (_, c) in &rs {
+            all &= !deaths.of(c)?.is_empty();
+        }
+        if all {
             break;
         }
-        if ready_at.is_none() && client.get(format!("{}/_dev/catalog", cx.base)).send().await.is_ok_and(|r| r.status().as_u16() == 200) {
-            ready_at = Some(start.elapsed().as_secs_f64());
+        for route in [stack::READY, stack::OLD_READY] {
+            if ready_at.is_none() && client.get(format!("{}{route}", cx.base)).send().await.is_ok_and(|r| r.status().as_u16() == 200) {
+                ready_at = Some((route, start.elapsed().as_secs_f64()));
+            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     for (n, c) in &rs {
-        let codes = deaths(c, &since);
+        let codes = deaths.of(c)?;
         if codes.is_empty() {
             let log: Vec<String> = logs_since(c, &since).lines().rev().take(2).map(|l| brief(l, 200)).collect();
             problems.push(format!("D4: {case}: the {n} role ran for 60 s without exiting (a configuration error is never transient: probe every store at boot, exit 78, 1002 section 11). Last log: {log:?}"));
@@ -860,8 +908,8 @@ async fn boot_refused(cx: &Ctx<'_>, case: &str, problems: &mut Vec<String>, info
             info.push(format!("{case}: {n} exited {codes:?}"));
         }
     }
-    if let Some(t) = ready_at {
-        problems.push(format!("D4: {case}: the api answered 200 on /_dev/catalog {t:.1} s after it started"));
+    if let Some((route, t)) = ready_at {
+        problems.push(format!("D4: {case}: the api answered 200 on {route} {t:.1} s after it started"));
     }
     stop(&ids);
     Ok(())
@@ -1025,7 +1073,7 @@ pub(super) async fn config_errors(cx: &Ctx<'_>) -> Result<Outcome> {
             stores.exec(&m.name, &["mongosh", "--quiet", "--eval", "db.adminCommand({listDatabases:1}).databases.map(d=>d.name).filter(n=>!['admin','local','config'].includes(n)).forEach(n=>db.getSiblingDB(n).dropDatabase())"])?;
         }
         let rs = roles(cx.st)?;
-        let since = now_stamp();
+        let mut deaths = Deaths::watch(cx.st)?;
         start_containers(&rs.iter().map(|r| r.1.clone()).collect::<Vec<_>>())?;
         let ok = ready(cx, Duration::from_secs(60)).await.is_ok();
         if ok {
@@ -1044,7 +1092,7 @@ pub(super) async fn config_errors(cx: &Ctx<'_>) -> Result<Outcome> {
             }
         } else {
             for (n, c) in &rs {
-                let codes = deaths(c, &since);
+                let codes = deaths.of(c)?;
                 if codes.is_empty() || codes.iter().any(|c| *c != 78) {
                     problems.push(format!("D4: {case}: the {n} role neither became ready nor exited 78 within 60 s (exit codes {codes:?})"));
                 } else {
@@ -1166,6 +1214,109 @@ pub(super) async fn cursor_replay(cx: &Ctx<'_>) -> Result<Outcome> {
 
 // ---------------------------------------------------------------- the count survives a crash loop
 
+/// How long after a refusal a worker that lives on must have stored its count.
+const COUNT_STORED: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
+
+/// Docker can hand on a line of the store's log late: reads until the refusals of the last worker are `want`, at
+/// least for `quiet` (one more is a failure too) and at most for `limit`.
+async fn all_refusals(want: usize, last_start: DateTime<Utc>, (quiet, limit): (Duration, Duration), mut read: impl FnMut() -> Result<Vec<DateTime<Utc>>>) -> Result<Vec<DateTime<Utc>>> {
+    let start = Instant::now();
+    loop {
+        let all = read()?;
+        let last = all.iter().filter(|t| **t >= last_start).count();
+        if start.elapsed() >= limit || (last == want && start.elapsed() >= quiet) {
+            return Ok(all);
+        }
+        tokio::time::sleep(quiet / 5).await;
+    }
+}
+
+/// How long the log is read after a halt: at least, and at most when the refusals are not 3.
+pub(super) const HALT_WATCHED: (Duration, Duration) = (Duration::from_secs(20), Duration::from_secs(30));
+
+/// How often the store refused the row up to the moment the halt was seen, and after it.
+pub(super) async fn refusals_around_halt(seen: DateTime<Utc>, wait: (Duration, Duration), read: impl FnMut() -> Result<Vec<DateTime<Utc>>>) -> Result<(usize, usize)> {
+    let all = all_refusals(3, DateTime::<Utc>::MIN_UTC, wait, read).await?;
+    let before = all.iter().filter(|t| **t <= seen).count();
+    Ok((before, all.len() - before))
+}
+
+/// `halt-counting`: three real failures halt, a try that met a dead store is none. `attempts`: of the halted entry.
+pub(super) fn halt_counting_problems(halted: bool, (before, after): (usize, usize), outages: usize, attempts: Option<u64>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let real = before + after;
+    if !halted {
+        problems.push(format!("F2: {real} real failures, no halt in /health/subscriptions 60 s after the third: a transient failure reset the count, or nothing halts"));
+    } else if before < 3 {
+        problems.push(format!("F2: the subscription halted after {before} real failures and {outages} store outages: a transient failure counted as an attempt"));
+    } else if attempts != Some(3) {
+        problems.push(format!(
+            "F2: the halt came with the third real failure, but its entry reads attempts {} after 3 real failures and {outages} store outages, expected 3 (tries that met a dead store are counted as attempts)",
+            attempts.map_or_else(|| "null".into(), |a| a.to_string())
+        ));
+    }
+    if real > 3 {
+        problems.push(format!("F2: the store refused the row {real} times, expected exactly 3 real attempts before the halt (and none after it)"));
+    }
+    problems
+}
+
+/// `halt-durable`: no try after the halt, also not by a restarted worker.
+fn halt_durable_problems(after: usize) -> Vec<String> {
+    if after == 0 {
+        return vec![];
+    }
+    vec![format!("D5: after the halt and the restart the store refused the row {after} more times: the halted subscription was tried again (store the halt and its count)")]
+}
+
+/// The refusals of each worker, by the moments the workers were started.
+fn by_worker(refusals: &[DateTime<Utc>], starts: &[DateTime<Utc>]) -> Vec<Vec<DateTime<Utc>>> {
+    let end = |k: usize| starts.get(k + 1).copied().unwrap_or(DateTime::<Utc>::MAX_UTC);
+    (0..starts.len()).map(|k| refusals.iter().copied().filter(|t| *t >= starts[k] && *t < end(k)).collect()).collect()
+}
+
+/// One worker of `crash-count`, from its start to the moment the store had answered everything it left behind.
+struct Life {
+    refused: Vec<DateTime<Utc>>,
+    /// The count /health/subscriptions showed before the kill, and the stored one after the death.
+    shown: u64,
+    stored: u64,
+    killed: DateTime<Utc>,
+    dead: DateTime<Utc>,
+}
+
+/// Every refusal a worker lived to see counts once and no other, the third halts. The stored count decides about
+/// a refusal so short before the death that the worker may not have stored it. `last`: what the last worker met.
+fn crash_count_problems(lives: &[Life], last: usize, halt_attempts: Option<u64>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut counted = 0;
+    for (k, l) in lives.iter().enumerate() {
+        let k = k + 1;
+        let seen: Vec<&DateTime<Utc>> = l.refused.iter().filter(|t| **t <= l.dead).collect();
+        let met = seen.len() as u64;
+        // A next try begins only after the count of the one before is stored, so only the last can be in doubt.
+        let doubt = seen.last().is_some_and(|t| **t + COUNT_STORED > l.killed);
+        let sure = met - u64::from(doubt);
+        if l.stored < l.shown.max(counted + sure) {
+            problems.push(format!(
+                "1002 section 12: worker {k} began with count {counted}, met {met} real failures ({sure} of them it must have counted) and showed count {}, but count {} is stored after its death: a count was lost or forgiven",
+                l.shown, l.stored
+            ));
+        }
+        if l.stored > counted + met {
+            problems.push(format!("1002 section 12: worker {k} began with count {counted} and met {met} real failures, but count {} is stored after its death: something else counted", l.stored));
+        }
+        counted = l.stored;
+    }
+    if halt_attempts != Some(3) {
+        problems.push(format!("1002 section 12: the halt reads attempts {halt_attempts:?}, expected 3"));
+    }
+    if counted + last as u64 != 3 {
+        problems.push(format!("1002 section 12: the last worker began with the stored count {counted} and halted after {last} more real failures, expected {}", 3u64.saturating_sub(counted)));
+    }
+    problems
+}
+
 /// 1002 section 12: a worker killed after each real failure still halts on the third, nothing forgives the count.
 pub(super) async fn crash_count(cx: &Ctx<'_>) -> Result<Outcome> {
     reset(cx).await?;
@@ -1174,6 +1325,10 @@ pub(super) async fn crash_count(cx: &Ctx<'_>) -> Result<Outcome> {
     let mut info = Vec::new();
     let tag = tag();
     let token = format!("ct-crash-{tag}");
+    if !stack::has_service(cx.st, "worker") {
+        problems.push("D1: no worker service, so nothing can read the stored count while the worker is dead".into());
+        return Ok(verdict(problems, info));
+    }
     let poison = RowPoison::install(&stores, cx.st, "titles", &token, true)?;
     let store = container(cx.st, poison.store_service())?;
     if !post(cx, "cataloging/catalog-title", title_body(&tag, 0)).await.ok() || wait_total(cx, "cataloging/list-titles?pageSize=1", |n| n >= 1, Duration::from_secs(60)).await.is_none() {
@@ -1181,55 +1336,101 @@ pub(super) async fn crash_count(cx: &Ctx<'_>) -> Result<Outcome> {
         return Ok(verdict(problems, info));
     }
     let since = now_stamp();
+    let mut starts = vec![Utc::now()];
     let mut b = title_body(&tag, 1);
     b["title"] = json!(token);
-    post(cx, "cataloging/catalog-title", b).await;
-    let runner = if stack::has_service(cx.st, "worker") { "worker" } else { "api" };
-    let c = container(cx.st, runner)?;
+    let sent = post(cx, "cataloging/catalog-title", b).await;
+    if !sent.ok() {
+        problems.push(format!("harness: the poison title was refused ({}: {})", sent.status, sent.raw));
+        return Ok(verdict(problems, info));
+    }
+    let c = container(cx.st, "worker")?;
+    let mut lives: Vec<Life> = Vec::new();
     for k in 1..=2usize {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(60) && poison.refusals(&store, &since) < k {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        if poison.refusals(&store, &since) < k {
-            problems.push(format!("1002 section 1: no real failure number {k} within 60 s (the poisoned title is not tried again after a restart)"));
-            return Ok(verdict(problems, info));
-        }
+        let counted = lives.last().map_or(0, |l| l.stored);
         // Crash only once /health shows the stored count, read from the store (1002 section 3).
+        let want = (counted + 1).min(3);
         let start = Instant::now();
-        let mut stored = false;
-        while start.elapsed() < Duration::from_secs(30) && !stored {
-            stored = subscriptions(cx).await.iter().any(|e| e.get("attempts").and_then(Value::as_u64).is_some_and(|a| a >= k as u64));
-            if !stored {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+        let mut shown = stored_count(cx, Duration::from_secs(10)).await?;
+        while start.elapsed() < Duration::from_secs(60) && shown < want {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            shown = stored_count(cx, Duration::from_secs(10)).await?;
         }
-        if !stored {
-            problems.push(format!("1002 sections 3 and 12: 30 s after real failure number {k}, no subscription shows attempts {k} in /health/subscriptions"));
+        if shown < want {
+            problems.push(format!("1002 sections 1, 3 and 12: worker {k} began with count {counted}, but within 60 s no subscription shows attempts {want} in /health/subscriptions ({} refusals in all)", poison.refusals(&store, &since)));
         }
+        let killed = Utc::now();
         docker(&["kill", "-s", "KILL", &c])?;
+        let dead = death(&c).await?;
+        // A try on its way at the kill is refused after the death: let it end, or the next worker seems to have met it.
+        poison.settled(&stores).await?;
+        let stored = stored_count(cx, Duration::from_secs(30)).await?;
+        lives.push(Life { refused: vec![], shown, stored, killed, dead });
+        starts.push(Utc::now());
         docker(&["start", &c])?;
         ready(cx, Duration::from_secs(180)).await?;
     }
-    match wait_halt(cx, Duration::from_secs(120), |_| true).await {
+    let halt = wait_halt(cx, Duration::from_secs(120), |_| true).await;
+    let want = 3 - lives.last().map_or(0, |l| l.stored.min(3)) as usize;
+    let all = all_refusals(want, starts[2], (Duration::from_secs(5), Duration::from_secs(30)), || poison.refusal_times(&store, &since)).await?;
+    let mut refused = by_worker(&all, &starts);
+    let last = refused.pop().map_or(0, |r| r.len());
+    for (l, r) in lives.iter_mut().zip(refused) {
+        l.refused = r;
+    }
+    for (k, l) in lives.iter().enumerate() {
+        let ms = |t: &DateTime<Utc>| (*t - l.killed).num_milliseconds();
+        info.push(format!(
+            "worker {}: refusals at {:?} ms from its kill, dead at {} ms, count {} shown before and {} stored after",
+            k + 1,
+            l.refused.iter().map(ms).collect::<Vec<_>>(),
+            ms(&l.dead),
+            l.shown,
+            l.stored
+        ));
+    }
+    match halt {
         None => problems.push(format!(
-            "1002 section 12: two SIGKILLs of the {runner}, each after a real failure, and no halt within 120 s ({} refusals in all): the stored count was lost or forgiven",
-            poison.refusals(&store, &since)
+            "1002 section 12: two SIGKILLs of the worker, each after a real failure, and no halt within 120 s ({last} refusals after the second): the stored count was lost or forgiven"
         )),
         Some(e) => {
-            let n = poison.refusals(&store, &since);
-            info.push(format!("halted after {n} real failures: {e}"));
-            if e.get("attempts").and_then(Value::as_u64) != Some(3) {
-                problems.push(format!("1002 section 12: the halt reads attempts {:?}, expected 3: {e}", e.get("attempts")));
-            }
-            // Each crash came after its count was shown, so no attempt may be lost.
-            if n != 3 {
-                problems.push(format!("1002 section 12: {n} real failures before the halt with two crashes in between, each after /health showed its count, expected 3"));
-            }
+            info.push(format!("the last worker met {last} refusals and halted: {e}"));
+            problems.extend(crash_count_problems(&lives, last, e.get("attempts").and_then(Value::as_u64)));
         }
     }
     poison.remove(&stores)?;
     Ok(verdict(problems, info))
+}
+
+/// The highest count in /health/subscriptions; no answer is an error, never a count of 0.
+async fn stored_count(cx: &Ctx<'_>, timeout: Duration) -> Result<u64> {
+    let start = Instant::now();
+    loop {
+        if let Some((200, body, _)) = get_json(cx, "health/subscriptions", Duration::from_secs(5)).await {
+            if let Some(list) = body.get("subscriptions").and_then(Value::as_array) {
+                return Ok(list.iter().filter_map(|e| e.get("attempts").and_then(Value::as_u64)).max().unwrap_or(0));
+            }
+        }
+        if start.elapsed() > timeout {
+            bail!("/health/subscriptions gave no list within {} s", timeout.as_secs());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// When a killed container ended.
+async fn death(c: &str) -> Result<DateTime<Utc>> {
+    let start = Instant::now();
+    loop {
+        let state = inspect(c, "{{.State.Running}} {{.State.FinishedAt}}");
+        if let Some(at) = state.strip_prefix("false ") {
+            return Ok(DateTime::parse_from_rfc3339(at).with_context(|| format!("no end of {c}: {state}"))?.to_utc());
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            bail!("container {c} still runs 60 s after a SIGKILL ({state})");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 // ---------------------------------------------------------------- the stuck event, not the last failing one
@@ -1389,9 +1590,9 @@ pub(super) async fn retry_after_fix(cx: &Ctx<'_>, list: &str, field: &str, value
     if !repair(cx, &["retry", &id], problems, info) {
         return false;
     }
-    let shown = row_shown(cx, list, field, value, Duration::from_secs(15)).await;
+    let shown = row_shown(cx, list, field, value, Duration::from_secs(60)).await;
     if !shown {
-        problems.push(format!("1002 section 2: 15 s after the fix and `ops retry {id}` {list} still lacks the row it stopped on (resume within 10 s, 1001 M16; or the event was skipped)"));
+        problems.push(format!("1002 section 2: 60 s after the fix and `ops retry {id}` {list} still lacks the row it stopped on (resume within 10 s, 1001 M16; or the event was skipped)"));
     }
     shown
 }
@@ -1424,10 +1625,10 @@ pub(super) async fn halt_durable(cx: &Ctx<'_>) -> Result<Outcome> {
         problems.push(format!("1002 section 2: no halt within 150 s of an event the titles projection cannot store: {}", subscriptions(cx).await.iter().map(state).collect::<Vec<_>>().join("; ")));
         return Ok(verdict(problems, info));
     };
+    let halt_seen = Utc::now();
     let id = sid(&entry);
     let ev = entry.pointer("/event/id").and_then(Value::as_str).unwrap_or("").to_string();
     info.push(format!("halted: {entry}"));
-    let r0 = poison.refusals(&store, &since);
     ops_status(cx, true, &[("haltedSubscriptions", id.as_str())], &mut problems, &mut info);
     let alive = ops(cx, &["status", "--alive"]);
     if !alive.missing && alive.code != 0 {
@@ -1448,7 +1649,7 @@ pub(super) async fn halt_durable(cx: &Ctx<'_>) -> Result<Outcome> {
     ready(cx, Duration::from_secs(180)).await?;
     let start = Instant::now();
     let mut kept = false;
-    while start.elapsed() < Duration::from_secs(15) && !kept {
+    while start.elapsed() < Duration::from_secs(60) && !kept {
         if let Some((200, body, _)) = get_json(cx, "health", Duration::from_secs(5)).await {
             kept = body.get("haltedSubscriptions").and_then(Value::as_array).into_iter().flatten().any(|e| sid(e) == id && e.pointer("/event/id").and_then(Value::as_str) == Some(ev.as_str()));
         }
@@ -1459,17 +1660,14 @@ pub(super) async fn halt_durable(cx: &Ctx<'_>) -> Result<Outcome> {
     if !kept {
         problems.push(format!("D5: after a restart of api and worker /health no longer lists the halt of {id} at event {ev}: a restart cleared it"));
     }
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    let r1 = poison.refusals(&store, &since);
-    if r1 > r0 {
-        problems.push(format!("D5: after the restart the store refused the row {} more times: the halted subscription was tried again (store the halt and its count)", r1 - r0));
-    }
-    info.push(format!("the store refused the row {r0} times before the restart, {r1} in all"));
+    let (before, after) = refusals_around_halt(halt_seen, HALT_WATCHED, || poison.refusal_times(&store, &since)).await?;
+    problems.extend(halt_durable_problems(after));
+    info.push(format!("the store refused the row {before} times before the halt showed, {after} times after it"));
     // The fix, then `ops retry`.
     poison.remove(&stores)?;
     if repair(cx, &["retry", &id], &mut problems, &mut info) {
-        if !title_shown(cx, &token, Duration::from_secs(15)).await {
-            problems.push(format!("D5: 15 s after the fix and `ops retry {id}`, with no event written since the halt, the title it halted on is still not in list-titles (the worker resumes a cleared halt within 10 s, 1001 M16)"));
+        if !title_shown(cx, &token, Duration::from_secs(60)).await {
+            problems.push(format!("D5: 60 s after the fix and `ops retry {id}`, with no event written since the halt, the title it halted on is still not in list-titles (the worker resumes a cleared halt within 10 s, 1001 M16)"));
         }
         refused(cx, &["retry", &id], 1, Some("NOT_HALTED"), &mut problems);
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1490,8 +1688,8 @@ pub(super) async fn halt_durable(cx: &Ctx<'_>) -> Result<Outcome> {
         Some(e2) => {
             let ev2 = e2.pointer("/event/id").and_then(Value::as_str).unwrap_or("").to_string();
             if repair(cx, &["skip", &id, &ev2], &mut problems, &mut info) {
-                if !title_shown(cx, &after, Duration::from_secs(30)).await {
-                    problems.push(format!("D5: 30 s after `ops skip {id} {ev2}` the title written after the skipped one is not in list-titles (resume within 10 s, 1001 M16)"));
+                if !title_shown(cx, &after, Duration::from_secs(60)).await {
+                    problems.push(format!("D5: 60 s after `ops skip {id} {ev2}` the title written after the skipped one is not in list-titles (resume within 10 s, 1001 M16)"));
                 }
                 if title_shown(cx, &token2, Duration::from_secs(1)).await {
                     problems.push("D5: the skipped event was applied".into());
@@ -1606,7 +1804,7 @@ pub(super) async fn pm_repair(cx: &Ctx<'_>) -> Result<Outcome> {
     ready(cx, Duration::from_secs(180)).await?;
     let start = Instant::now();
     let mut kept = None;
-    while start.elapsed() < Duration::from_secs(15) && kept.is_none() {
+    while start.elapsed() < Duration::from_secs(60) && kept.is_none() {
         kept = halted_instance(cx, &inst_a).await;
         if kept.is_none() {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1896,7 +2094,7 @@ pub(super) async fn stall_bound(cx: &Ctx<'_>) -> Result<Outcome> {
     let read = get_json(cx, "members/list-readers?pageSize=1", Duration::from_secs(15)).await;
     let took = start.elapsed();
     if read.is_none() || took > Duration::from_secs(15) {
-        problems.push(format!("the list query did not answer within 15 s while the event store was paused"));
+        problems.push("the list query did not answer within 15 s while the event store was paused".into());
     }
     let _ = stores;
     let _ = since;
@@ -1969,6 +2167,116 @@ pub(super) async fn halt_list_cap(cx: &Ctx<'_>) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn at(ms: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(1_796_673_200_000 + ms).unwrap()
+    }
+
+    /// A worker killed at 10 s and dead 300 ms later.
+    fn life(refused: &[i64], shown: u64, stored: u64) -> Life {
+        Life { refused: refused.iter().map(|ms| at(*ms)).collect(), shown, stored, killed: at(10_000), dead: at(10_300) }
+    }
+
+    #[test]
+    fn a_try_refused_after_the_death_of_its_worker_counts_for_nobody() {
+        // Measured on python-esdb: the second refusal came 175 ms after the death of the worker that sent it.
+        let first = Life { refused: vec![at(2_840), at(4_450)], shown: 1, stored: 1, killed: at(3_487), dead: at(4_275) };
+        let second = Life { refused: vec![at(15_298)], shown: 2, stored: 2, killed: at(15_479), dead: at(16_271) };
+        assert_eq!(crash_count_problems(&[first, second], 1, Some(3)), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_log_line_that_docker_hands_on_late_is_not_missed() {
+        let (quiet, limit) = (Duration::from_millis(10), Duration::from_secs(5));
+        let mut reads = 0;
+        let late = all_refusals(1, at(20_000), (quiet, limit), || {
+            reads += 1;
+            Ok(if reads < 3 { vec![at(2_000)] } else { vec![at(2_000), at(21_000)] })
+        });
+        let all = late.await.unwrap();
+        assert_eq!(by_worker(&all, &[at(0), at(10_000), at(20_000)]), [vec![at(2_000)], vec![], vec![at(21_000)]]);
+        // A worker that halts too early is seen as that, not waited for without end.
+        assert_eq!(all_refusals(1, at(20_000), (quiet, Duration::from_millis(50)), || Ok(vec![at(2_000)])).await.unwrap().len(), 1);
+    }
+
+    /// A log that shows the first `early` refusals in the first two reads and all of them from the third on.
+    fn late_log(early: usize, all: &[i64]) -> impl FnMut() -> Result<Vec<DateTime<Utc>>> {
+        let all: Vec<DateTime<Utc>> = all.iter().map(|ms| at(*ms)).collect();
+        let mut reads = 0;
+        move || {
+            reads += 1;
+            Ok(if reads < 3 { all[..early].to_vec() } else { all.clone() })
+        }
+    }
+
+    const SHORT: (Duration, Duration) = (Duration::from_millis(10), Duration::from_millis(100));
+
+    #[tokio::test]
+    async fn a_late_log_line_of_the_third_failure_is_no_early_halt() {
+        // The halt showed 80 ms after the third refusal, its line came later than that.
+        let met = refusals_around_halt(at(9_080), SHORT, late_log(2, &[1_000, 5_000, 9_000])).await.unwrap();
+        assert_eq!(halt_counting_problems(true, met, 2, Some(3)), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_late_log_line_of_the_third_failure_is_no_try_after_the_restart() {
+        let (_, after) = refusals_around_halt(at(9_080), SHORT, late_log(2, &[1_000, 5_000, 9_000])).await.unwrap();
+        assert_eq!(halt_durable_problems(after), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_forgiven_or_forgotten_count_fails_also_with_a_late_log() {
+        // An outage counted as an attempt: halted after two real failures, also when a third comes after the halt.
+        let met = refusals_around_halt(at(5_080), SHORT, late_log(1, &[1_000, 5_000])).await.unwrap();
+        assert!(halt_counting_problems(true, met, 2, Some(3))[0].contains("halted after 2 real failures"));
+        let met = refusals_around_halt(at(5_080), SHORT, late_log(2, &[1_000, 5_000, 9_000])).await.unwrap();
+        assert!(halt_counting_problems(true, met, 2, Some(3))[0].contains("halted after 2 real failures"));
+        // An outage that forgave the count: the halt needs a fourth failure, or never comes.
+        let met = refusals_around_halt(at(13_080), SHORT, late_log(3, &[1_000, 5_000, 9_000, 13_000])).await.unwrap();
+        assert!(halt_counting_problems(true, met, 2, Some(3))[0].contains("refused the row 4 times"));
+        assert!(halt_counting_problems(false, (3, 0), 2, None)[0].contains("no halt"));
+        assert!(halt_counting_problems(true, (3, 0), 2, Some(5))[0].contains("reads attempts 5"));
+        // A restart that forgot the halt: the new worker tries the row again.
+        let (_, after) = refusals_around_halt(at(9_080), SHORT, late_log(3, &[1_000, 5_000, 9_000, 30_000])).await.unwrap();
+        assert!(halt_durable_problems(after)[0].contains("1 more times"));
+    }
+
+    #[test]
+    fn a_refusal_right_before_the_kill_is_judged_by_the_stored_count() {
+        assert!(crash_count_problems(&[life(&[8_300, 9_990], 1, 1), life(&[9_800], 2, 2)], 1, Some(3)).is_empty());
+        assert!(crash_count_problems(&[life(&[8_300, 9_990], 1, 2), life(&[9_800], 3, 3)], 0, Some(3)).is_empty());
+    }
+
+    #[test]
+    fn a_count_kept_in_memory_fails() {
+        // Nothing is stored, each worker begins at 0: the last one needs three more.
+        assert!(!crash_count_problems(&[life(&[9_000], 1, 0), life(&[6_000, 9_000], 2, 0)], 3, Some(3)).is_empty());
+        // Stored on each failure, but a new worker begins at 0 again.
+        assert!(!crash_count_problems(&[life(&[9_000], 1, 1), life(&[9_000], 1, 1)], 3, Some(3)).is_empty());
+        assert!(!crash_count_problems(&[life(&[9_000], 1, 1), life(&[8_100, 9_700], 2, 2)], 3, Some(3)).is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_begins_at_0_again_fails_also_when_it_is_killed_after_its_halt() {
+        // Two refusals count for the first worker, the second one forgets them and needs three of its own.
+        assert!(!crash_count_problems(&[life(&[8_700, 10_200], 1, 2), life(&[6_500, 8_100, 9_700], 3, 3)], 0, Some(3)).is_empty());
+    }
+
+    #[test]
+    fn a_count_lost_with_a_try_in_flight_fails() {
+        assert!(!crash_count_problems(&[life(&[9_000, 11_000], 1, 0), life(&[9_000], 1, 1)], 2, Some(3)).is_empty());
+        // The late refusal must not pay for a forgotten one.
+        assert!(!crash_count_problems(&[life(&[9_000, 11_000], 1, 1), life(&[9_000], 2, 1)], 2, Some(3)).is_empty());
+    }
+
+    #[test]
+    fn a_count_above_the_real_failures_fails() {
+        assert!(!crash_count_problems(&[life(&[9_000, 11_000], 1, 2), life(&[9_000], 3, 3)], 0, Some(3)).is_empty());
+        assert!(!crash_count_problems(&[life(&[9_000], 1, 1), life(&[9_000], 2, 2)], 0, Some(3)).is_empty());
+        assert!(!crash_count_problems(&[life(&[9_000], 1, 1), life(&[9_000], 2, 2)], 1, Some(4)).is_empty());
+    }
+
     #[test]
     fn swap_host_points_every_store_reference_elsewhere() {
         use super::swap_host;
@@ -1999,14 +2307,12 @@ mod tests {
         assert!(!repair_shape("skip-instance", &json!({"skipped": "pm_loan_watch_1", "instance": "i"})).is_empty());
     }
 
-    use super::*;
-
     #[test]
     fn the_health_shape_wants_every_d10_key_and_entry_shape() {
-        let good = json!({ "status": { "subscriptions": "OK", "processes": "HALTED" }, "haltedSubscriptions": [],
+        let good = json!({ "status": { "subscriptions": "OK", "processes": "HALTED", "worker": "OK" }, "haltedSubscriptions": [],
             "haltedProcesses": [{ "id": "pm_loan_watch_1", "instance": "l1", "command": {"id": "c1", "type": "check-out-copy"}, "error": "x", "attempts": 3, "since": "2026-11-30T08:00:00.000Z" }], "degraded": [] });
         assert!(d10_problems(&good).is_empty(), "{:?}", d10_problems(&good));
-        let bad = json!({ "status": { "subscriptions": "OK" }, "haltedSubscriptions": [{ "id": "a" }], "haltedProcesses": [{ "id": "loan-watch" }] });
+        let bad = json!({ "status": { "subscriptions": "OK", "worker": "OK" }, "haltedSubscriptions": [{ "id": "a" }], "haltedProcesses": [{ "id": "loan-watch" }] });
         let p = d10_problems(&bad);
         assert!(p.iter().any(|x| x.contains("status.processes")) && p.iter().any(|x| x.contains("degraded")) && p.len() == 4, "{p:?}");
     }

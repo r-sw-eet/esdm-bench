@@ -1,5 +1,5 @@
 //! manufacturing: a contract manufacturer's website takes requests (RFQs); a policy drafts a quote
-//! for each, sales prices, sends and closes them. The guards decide as in the model:
+//! for each with a quantity above 0, sales prices, sends and closes them. The guards decide as in the model:
 //! send needs `contains(product, "c")`, accept needs a date in the future, a tag and enough value.
 
 use super::{mailbox, money, person};
@@ -66,6 +66,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
     let mut tl = Timeline::default();
     let mut requests = Vec::new();
     let mut quotes = Vec::new();
+    let mut unquoted = Vec::new();
     let mut t = 0.0;
     for i in 1..=n {
         t += rng.exp(1.0);
@@ -95,16 +96,14 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
         }
         requests.push((req.clone(), customer.clone(), email, product.clone(), quantity, withdrawn));
 
+        if quantity <= 0 {
+            unquoted.push(format!("${req}"));
+            continue;
+        }
         let key = format!("quote-{i}");
         let id = format!("${key}");
         let mut q = Quote { key: key.clone(), req: req.clone(), customer, product, quantity, tags, amount: None, valid_until: None, status: "drafted" };
         let capture = Resolve::new("quoting/list-quotes", 200, "requestId", &format!("${req}"), Some(&key));
-        // Policy constraints are prose in ESDM and no generator compiles them, so quantity 0 is drafted too.
-        if quantity <= 0 {
-            tl.push(t + 2.0, &key, "await-quote", "", Value::Null, 0).resolve = Some(capture);
-            quotes.push(q);
-            continue;
-        }
         let mut at = t + 2.0 + rng.exp(20.0);
         let x = rng.f64();
         let mut first = true;
@@ -203,6 +202,16 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
             key: id_key(),
         },
     ];
+    if !unquoted.is_empty() {
+        checks.push(Check::Never {
+            name: "no-quote-for-quantity-0".into(),
+            query: "quoting/list-quotes".into(),
+            page_size: 200,
+            field: "requestId".into(),
+            values: unquoted.clone(),
+            why: "the constraint `quantity > 0` of the policy draft-quote-on-request is not enforced (blueprint R9-4)".into(),
+        });
+    }
     let mut srng = root.fork("samples");
     for _ in 0..8.min(quotes.len()) {
         let q = srng.pick(&quotes);
@@ -226,7 +235,7 @@ pub fn generate(scale: f64, seed: u64) -> Draft {
     }
 
     Draft {
-        description: format!("{n} requests (RFQs) with realistic products, quantities and tags; the policy drafts {} quotes, which are priced, sent and accepted or rejected; send and accept refusals follow the model's FEEL guards.", quotes.len()),
+        description: format!("{n} requests (RFQs) with realistic products, quantities and tags; the policy drafts {} quotes (none for the {} requests with quantity 0), which are priced, sent and accepted or rejected; send and accept refusals follow the model's FEEL guards.", quotes.len(), unquoted.len()),
         entities: BTreeMap::from([("requests".into(), n), ("quotes".into(), quotes.len() as u64)]),
         commands: tl.finish(),
         queries,
@@ -253,10 +262,12 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_drafts_a_quote_for_every_request_even_quantity_zero() {
+    fn a_request_with_quantity_zero_gets_no_quote_and_nothing_waits_for_one() {
         let d = generate(0.25, 1);
-        let zero = d.commands.iter().filter(|c| c.kind == "submit-request" && c.body["quantity"] == 0).count();
-        assert!(zero > 0, "the seed should hold a quantity-0 request");
-        assert_eq!(quote_rows(&d).len() as u64, d.entities["requests"]);
+        let zero: Vec<String> = d.commands.iter().filter(|c| c.kind == "submit-request" && c.body["quantity"] == 0).map(|c| format!("${}", c.capture.as_ref().unwrap())).collect();
+        assert!(!zero.is_empty(), "the seed should hold a quantity-0 request");
+        assert_eq!(quote_rows(&d).len() + zero.len(), d.entities["requests"] as usize);
+        assert!(!d.commands.iter().filter_map(|c| c.resolve.as_ref()).any(|r| zero.contains(&r.match_value)));
+        assert!(d.checks.iter().any(|c| matches!(c, Check::Never { values, .. } if *values == zero)));
     }
 }

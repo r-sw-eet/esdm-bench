@@ -1,7 +1,7 @@
 //! One timed run of one app on one target: boot, write, catch-up, timers and outbound, verify,
 //! read, tear down.
 
-use crate::client::{Api, Clash};
+use crate::client::{Api, Clash, WaitFor};
 use crate::config::Config;
 use crate::machine::{self, Machine};
 use crate::mock;
@@ -63,7 +63,12 @@ pub struct WritePhase {
     pub expected_refusals: u64,
     pub unexpected: u64,
     pub errors: u64,
-    pub skipped_missing_capture: u64,
+    /// Commands without an answer within the limit: the app may have done them all the same.
+    #[serde(default)]
+    pub unanswered: u64,
+    /// Commands not sent because they build on one without an answer.
+    #[serde(default)]
+    pub skipped_behind_unanswered: u64,
     pub awaits: u64,
     pub await_wait: Lat,
     pub await_timeouts: u64,
@@ -108,6 +113,9 @@ pub struct ReadPhase {
     pub errors: u64,
     pub skipped: u64,
     pub samples: Vec<Unexpected>,
+    /// Why the phase was stopped before its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<String>,
 }
 
 /// Reads and writes at once, like a site in use: each side measured under the other's load.
@@ -127,6 +135,10 @@ pub struct MixedPhase {
     pub write_latency: Lat,
     pub write_unexpected: u64,
     pub write_errors: u64,
+    #[serde(default)]
+    pub write_unanswered: u64,
+    #[serde(default)]
+    pub skipped_behind_unanswered: u64,
     pub await_timeouts: u64,
     /// From a write's answer until a read shows it (sampled).
     pub freshness: Lag,
@@ -198,6 +210,12 @@ pub struct RunResult {
     pub write_concurrency: usize,
     pub read_concurrency: usize,
     pub noisy: bool,
+    /// `--stores-in-memory`: the speeds of this run do not compare with those of others.
+    #[serde(default)]
+    pub stores_in_memory: bool,
+    /// On battery, or the power state changed during the run: the speeds do not compare with those of others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub power_warnings: Vec<String>,
     pub machine_before: Machine,
     pub machine_after: Machine,
     pub build_s: f64,
@@ -228,6 +246,44 @@ pub struct RunResult {
     pub notes: Vec<String>,
 }
 
+impl RunResult {
+    /// Everything this run checked and found wrong, one line each; empty for a run that passed.
+    pub fn failures(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.error.iter().map(|e| e.lines().next().unwrap_or("").to_string()).collect();
+        out.extend(self.verify.iter().filter(|c| !c.pass).map(|c| format!("{}: {}", c.name, c.detail)));
+        let m = self.mixed.clone().unwrap_or_default();
+        for (what, n) in [
+            ("commands answered with another status than the workload expects", self.write.unexpected + m.write_unexpected),
+            ("commands whose request failed", self.write.errors + m.write_errors),
+            ("waits for the read side that ran out of time", self.write.await_timeouts + m.await_timeouts),
+            ("queries answered with another status than the workload expects", self.read.unexpected + m.read_unexpected),
+            ("queries without an answer", self.read.errors + m.read_errors),
+        ] {
+            if n > 0 {
+                out.push(format!("{n} {what}"));
+            }
+        }
+        let unanswered = self.write.unanswered + m.write_unanswered;
+        if unanswered > 0 {
+            let behind = self.write.skipped_behind_unanswered + m.skipped_behind_unanswered;
+            out.push(format!("{unanswered} commands without an answer within {} s, so it is unknown whether the app did them; {behind} commands that build on them were not sent", crate::client::ANSWER_LIMIT.as_secs()));
+        }
+        if out.is_empty() && !self.verify_pass {
+            out.push("the end state was not checked".into());
+        }
+        out
+    }
+
+    /// As for `conform`: 0 passed, 1 a check failed, 2 the stack could not be built or booted.
+    pub fn exit_code(&self) -> i32 {
+        match (self.boot_s > 0.0, self.failures().is_empty()) {
+            (false, _) => 2,
+            (_, false) => 1,
+            _ => 0,
+        }
+    }
+}
+
 struct Rec {
     kind: String,
     us: u64,
@@ -253,7 +309,8 @@ struct Shared {
     refused: u64,
     unexpected: u64,
     errors: u64,
-    skipped: u64,
+    unanswered: u64,
+    skipped_behind_unanswered: u64,
     awaits: u64,
     await_us: Vec<u64>,
     await_timeouts: u64,
@@ -277,7 +334,20 @@ const MAX_LOSS_RECORDS: usize = 20;
 /// Read latencies per query kind, unexpected statuses, errors and samples.
 type ReadTally = Arc<Mutex<(BTreeMap<String, Vec<u64>>, u64, u64, Vec<Unexpected>)>>;
 
+fn own_names(cmd: &Cmd) -> impl Iterator<Item = &str> {
+    cmd.resolve.iter().filter_map(|r| r.capture.as_deref()).chain(cmd.capture.as_deref()).chain(cmd.mark.as_deref())
+}
+
 impl Shared {
+    /// A command is not sent because `dead` never comes.
+    fn skip(&mut self, api: &Api, cmd: &Cmd, dead: &str) {
+        self.skipped_dead += 1;
+        if api.is_unanswered_name(dead) {
+            self.skipped_behind_unanswered += 1;
+            own_names(cmd).for_each(|n| api.mark_unanswered(n));
+        }
+    }
+
     /// Notes that `capture` can never arrive; the source answer is the last one naming `source`.
     fn lose(&mut self, api: &Api, capture: Option<&str>, cmd: &Cmd, cause: String, source: &[String]) {
         let Some(c) = capture else { return };
@@ -426,6 +496,23 @@ fn is_conflict(a: &crate::client::Answer) -> bool {
     a.status == 409 && a.body.pointer("/details/errorCode").and_then(Value::as_str) == Some("CONCURRENCY_CONFLICT")
 }
 
+/// Waits until every name is captured. No time limit of its own: what sets a name may be far back in
+/// the queue, and it either arrives or is lost. The stall guard and the phase cap end a phase that hangs.
+async fn await_names(api: &Api, names: &[String]) -> Result<(), Miss> {
+    loop {
+        if api.halted() {
+            return Err(Miss::Halted);
+        }
+        if let Some(d) = first_dead(api, names) {
+            return Err(Miss::Dead(d));
+        }
+        if names.iter().all(|n| api.lookup(n).is_some()) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Only the POST holds a write permit: a command waiting on its key or on the read side holds
 /// none, so waits can never starve the commands they wait for.
 /// What a sent command answered: status, the id in the answer, the request body as sent, when.
@@ -437,7 +524,41 @@ struct Sent {
 }
 
 async fn send(api: Arc<Api>, cmd: Cmd, sh: Arc<Mutex<Shared>>, resolve_timeout: Duration, writes: Arc<Semaphore>, polls: Arc<Semaphore>) -> Option<Sent> {
+    let sent = attempt(api.clone(), &cmd, sh.clone(), resolve_timeout, writes, polls).await;
+    api.waits_no_more(cmd.seq);
+    // Whoever waits for a name must learn that it never comes: no path out of a command leaves one open.
+    if !api.halted() {
+        let mut s = sh.lock().unwrap();
+        for name in cmd.resolve.iter().filter_map(|r| r.capture.as_deref()).chain(cmd.capture.as_deref()) {
+            s.lose(&api, Some(name), &cmd, format!("{} did not name it", cmd.kind), &[]);
+        }
+        if let Some(m) = &cmd.mark {
+            api.kill(m);
+        }
+    }
+    sent
+}
+
+async fn attempt(api: Arc<Api>, cmd: &Cmd, sh: Arc<Mutex<Shared>>, resolve_timeout: Duration, writes: Arc<Semaphore>, polls: Arc<Semaphore>) -> Option<Sent> {
+    let mut inputs = cmd.after.clone();
+    inputs.extend(cmd.resolve.iter().flat_map(resolve_refs));
+    // The body's names too, except the one this command's own wait captures: nothing waits for a lost step.
+    let own = cmd.resolve.as_ref().and_then(|r| r.capture.clone());
+    let mut body_names = Vec::new();
+    crate::client::refs(&cmd.body, &mut body_names);
+    inputs.extend(body_names.into_iter().filter(|n| Some(n) != own.as_ref()));
+    api.waits_for(cmd.seq, &cmd.kind, WaitFor::Names(inputs.clone()));
+    let ready = await_names(&api, &inputs).await;
+    if let Err(Miss::Dead(d)) = &ready {
+        let mut s = sh.lock().unwrap();
+        s.skip(&api, cmd, d);
+        for name in cmd.resolve.iter().filter_map(|r| r.capture.as_deref()).chain(cmd.capture.as_deref()) {
+            s.lose(&api, Some(name), cmd, format!("needs {d}, which was lost"), &inputs);
+        }
+    }
+    ready.ok()?;
     if let Some(r) = &cmd.resolve {
+        api.waits_for(cmd.seq, &cmd.kind, WaitFor::Row(format!("{}={} in {}", r.match_field, r.match_value, r.query)));
         match resolve(&api, r, resolve_timeout, &polls).await {
             Ok(d) => {
                 let mut s = sh.lock().unwrap();
@@ -459,48 +580,43 @@ async fn send(api: Arc<Api>, cmd: Cmd, sh: Arc<Mutex<Shared>>, resolve_timeout: 
                         e.clone()
                     }
                     Miss::Dead(d) => {
-                        s.skipped_dead += 1;
+                        s.skip(&api, cmd, d);
                         format!("needs {d}, which was lost")
                     }
                     Miss::Halted => "stopped by the stall guard".to_string(),
                 };
                 if miss != Miss::Halted {
-                    s.lose(&api, r.capture.as_deref(), &cmd, cause.clone(), &names);
-                    s.lose(&api, cmd.capture.as_deref(), &cmd, cause, &names);
+                    s.lose(&api, r.capture.as_deref(), cmd, cause.clone(), &names);
+                    s.lose(&api, cmd.capture.as_deref(), cmd, cause, &names);
                 }
                 return None;
             }
         }
     }
     if cmd.path.is_empty() {
+        cmd.mark.iter().for_each(|m| api.capture(m, "done"));
         return None; // a pure wait
     }
     // A body naming an id another key captures waits for that capture, like a real caller would.
-    let waited = Instant::now();
     let mut names = Vec::new();
     crate::client::refs(&cmd.body, &mut names);
-    let sent_body = loop {
-        match api.resolve_value(&cmd.body) {
-            Ok(b) => break b,
-            Err(_) if api.halted() => return None,
-            Err(missing) if api.is_dead(&missing) => {
-                let mut s = sh.lock().unwrap();
-                s.skipped_dead += 1;
-                s.lose(&api, cmd.capture.as_deref(), &cmd, format!("needs {missing}, which was lost"), &names);
-                return None;
-            }
-            Err(_) if waited.elapsed() < resolve_timeout => tokio::time::sleep(Duration::from_millis(20)).await,
-            Err(missing) => {
-                let mut s = sh.lock().unwrap();
-                s.skipped += 1;
-                s.lose(&api, cmd.capture.as_deref(), &cmd, format!("{missing} not captured within {}s", resolve_timeout.as_secs()), &names);
-                return None;
-            }
+    if let Err(miss) = await_names(&api, &names).await {
+        if let Miss::Dead(missing) = miss {
+            let mut s = sh.lock().unwrap();
+            s.skip(&api, cmd, &missing);
+            s.lose(&api, cmd.capture.as_deref(), cmd, format!("needs {missing}, which was lost"), &names);
         }
-    };
+        return None;
+    }
+    let sent_body = api.resolve_value(&cmd.body).expect("every name of the body is captured");
     let body = sent_body.to_string();
     let sig = cmd.sign.as_ref().map(|s| (s.header.as_str(), s.valid));
+    api.waits_no_more(cmd.seq);
     let permit = writes.acquire_owned().await.unwrap();
+    if api.halted() {
+        return None;
+    }
+    api.waits_for(cmd.seq, &cmd.kind, WaitFor::Answer);
     let t0 = Instant::now();
     let mut answer = api.post(&cmd.path, &body, sig).await;
     for attempt in 1..=MAX_CONFLICT_RETRIES {
@@ -514,8 +630,14 @@ async fn send(api: Arc<Api>, cmd: Cmd, sh: Arc<Mutex<Shared>>, resolve_timeout: 
     let us = t0.elapsed().as_micros() as u64;
     drop(permit);
     let ack = Instant::now();
-    api.tick();
+    let unanswered = answer.as_ref().is_err_and(crate::client::is_unanswered);
+    if answer.is_ok() {
+        api.tick();
+    }
     let mut s = sh.lock().unwrap();
+    if unanswered {
+        own_names(cmd).for_each(|n| api.mark_unanswered(n));
+    }
     let seen = Unexpected {
         seq: cmd.seq,
         kind: cmd.kind.clone(),
@@ -523,6 +645,7 @@ async fn send(api: Arc<Api>, cmd: Cmd, sh: Arc<Mutex<Shared>>, resolve_timeout: 
         got: answer.as_ref().map_or(0, |a| a.status),
         body: match &answer {
             Ok(a) => a.raw.chars().take(300).collect(),
+            Err(e) if unanswered => format!("no answer within the limit, the app may have done it: {e}"),
             Err(e) => e.to_string(),
         },
     };
@@ -530,18 +653,23 @@ async fn send(api: Arc<Api>, cmd: Cmd, sh: Arc<Mutex<Shared>>, resolve_timeout: 
         s.last_by_ref.insert(n.clone(), seen.clone());
     }
     if !matches!(&answer, Ok(a) if (200..300).contains(&a.status)) {
-        s.lose(&api, cmd.capture.as_deref(), &cmd, format!("{} answered {}", cmd.kind, seen.got), &[]);
+        s.lose(&api, cmd.capture.as_deref(), cmd, if answer.is_ok() { format!("{} answered {}", cmd.kind, seen.got) } else { format!("{}: {}", cmd.kind, seen.body) }, &[]);
     }
     match answer {
-        Err(e) => {
-            s.errors += 1;
+        Err(_) => {
+            if unanswered {
+                s.unanswered += 1;
+            } else {
+                s.errors += 1;
+            }
             if s.samples.len() < 20 {
-                s.samples.push(Unexpected { seq: cmd.seq, kind: cmd.kind.clone(), expect: cmd.expect, got: 0, body: e.to_string() });
+                s.samples.push(seen);
             }
         }
         Ok(a) => {
             *s.status_counts.entry(a.status.to_string()).or_insert(0) += 1;
             if a.status == cmd.expect {
+                cmd.mark.iter().for_each(|m| api.capture(m, "done"));
                 if a.status >= 400 {
                     s.refused += 1;
                 } else {
@@ -728,6 +856,9 @@ async fn mixed_phase(api: Arc<Api>, tail: &[Cmd], w: &Workload, reads: u64, o: &
         })
     };
     for (i, is_read) in plan.iter().enumerate() {
+        if api.halted() {
+            break;
+        }
         if *is_read {
             let q = &w.queries[rng.below(w.queries.len() as u64) as usize];
             let Ok(path) = api.resolve_path(&q.path) else { continue };
@@ -737,6 +868,9 @@ async fn mixed_phase(api: Arc<Api>, tail: &[Cmd], w: &Workload, reads: u64, o: &
                 let t0 = Instant::now();
                 let r = api.get(&path).await;
                 let us = t0.elapsed().as_micros() as u64;
+                if r.is_ok() {
+                    api.tick();
+                }
                 ops_end.mark();
                 drop(permit);
                 let mut o = out.lock().unwrap();
@@ -809,6 +943,8 @@ async fn mixed_phase(api: Arc<Api>, tail: &[Cmd], w: &Workload, reads: u64, o: &
         write_latency: summarize(&write_all),
         write_unexpected: s.unexpected,
         write_errors: s.errors,
+        write_unanswered: s.unanswered,
+        skipped_behind_unanswered: s.skipped_behind_unanswered,
         await_timeouts: s.await_timeouts,
         freshness: Lag { tracked: f.0, observed: f.1.len() as u64, lag: summarize(&f.1), superseded, missed: f.2.clone(), ..Default::default() },
         samples: s.samples.iter().chain(r.3.iter()).cloned().collect(),
@@ -832,6 +968,9 @@ fn phase_cap(at_quarter: Duration, scale: f64) -> Duration {
     at_quarter.mul_f64((scale / 0.25).max(0.0)).max(MIN_CAP)
 }
 
+/// How often a phase says what moved and what it waits for.
+const SAY_EVERY: Duration = Duration::from_secs(60);
+
 /// Halts every wait when no command answered and no await resolved for `limit`, or when the
 /// phase has run for `cap`.
 fn spawn_stall_guard(api: Arc<Api>, limit: Duration, cap: Duration) -> tokio::task::JoinHandle<()> {
@@ -839,18 +978,27 @@ fn spawn_stall_guard(api: Arc<Api>, limit: Duration, cap: Duration) -> tokio::ta
         let started = tokio::time::Instant::now();
         let mut seen = api.progress.load(Ordering::Relaxed);
         let mut since = started;
+        let mut said = (seen, started);
+        let halt = || {
+            *api.stuck.lock().unwrap() = api.waiting_text();
+            api.halt.store(true, Ordering::Relaxed);
+        };
         loop {
             tokio::time::sleep(Duration::from_secs(5).min(limit).min(cap)).await;
             let now = api.progress.load(Ordering::Relaxed);
+            if said.1.elapsed() >= SAY_EVERY {
+                println!("    {} s: {} answers and fulfilled waits in the last {} s; {}", started.elapsed().as_secs(), now - said.0, said.1.elapsed().as_secs(), api.waiting_text());
+                said = (now, tokio::time::Instant::now());
+            }
             if started.elapsed() >= cap {
                 api.capped.store(true, Ordering::Relaxed);
-                api.halt.store(true, Ordering::Relaxed);
+                halt();
                 return;
             }
             if now != seen {
                 (seen, since) = (now, tokio::time::Instant::now());
             } else if since.elapsed() >= limit {
-                api.halt.store(true, Ordering::Relaxed);
+                halt();
                 return;
             }
         }
@@ -859,11 +1007,12 @@ fn spawn_stall_guard(api: Arc<Api>, limit: Duration, cap: Duration) -> tokio::ta
 
 /// Why a halted phase ended: too slow for its cap, or quiet for the stall limit.
 fn halt_reason(api: &Api, cap: Duration, wall_s: f64, answered: usize, total: usize, skipped_dead: u64, lost: u64) -> String {
-    if api.capped.load(Ordering::Relaxed) {
+    let why = if api.capped.load(Ordering::Relaxed) {
         too_slow_reason(cap, wall_s, answered, total)
     } else {
         stall_reason(STALL_LIMIT, answered, total, skipped_dead, lost)
-    }
+    };
+    format!("{why}; {}", api.stuck.lock().unwrap())
 }
 
 fn too_slow_reason(cap: Duration, wall_s: f64, answered: usize, total: usize) -> String {
@@ -916,7 +1065,8 @@ async fn write_phase(api: Arc<Api>, cmds: &[Cmd], concurrency: usize, resolve_ti
         expected_refusals: s.refused,
         unexpected: s.unexpected,
         errors: s.errors,
-        skipped_missing_capture: s.skipped,
+        unanswered: s.unanswered,
+        skipped_behind_unanswered: s.skipped_behind_unanswered,
         awaits: s.awaits,
         await_wait: summarize(&s.await_us),
         await_timeouts: s.await_timeouts,
@@ -959,7 +1109,11 @@ async fn read_phase(api: Arc<Api>, w: &Workload, concurrency: usize) -> ReadPhas
     let mut skipped = 0;
     let mut handles = Vec::new();
     let start = Instant::now();
+    let guard = spawn_stall_guard(api.clone(), STALL_LIMIT, phase_cap(MIXED_CAP_AT_QUARTER, w.meta.scale));
     for (i, q) in w.queries.iter().enumerate() {
+        if api.halted() {
+            break;
+        }
         let Ok(path) = api.resolve_path(&q.path) else {
             skipped += 1;
             continue;
@@ -970,6 +1124,9 @@ async fn read_phase(api: Arc<Api>, w: &Workload, concurrency: usize) -> ReadPhas
             let t0 = Instant::now();
             let r = api.get(&path).await;
             let us = t0.elapsed().as_micros() as u64;
+            if r.is_ok() {
+                api.tick();
+            }
             let mut o = out.lock().unwrap();
             match r {
                 Ok(a) => {
@@ -994,6 +1151,7 @@ async fn read_phase(api: Arc<Api>, w: &Workload, concurrency: usize) -> ReadPhas
     for h in handles {
         let _ = h.await;
     }
+    guard.abort();
     let wall = start.elapsed().as_secs_f64();
     let o = out.lock().unwrap();
     let all: Vec<u64> = o.0.values().flatten().copied().collect();
@@ -1007,6 +1165,7 @@ async fn read_phase(api: Arc<Api>, w: &Workload, concurrency: usize) -> ReadPhas
         errors: o.2,
         skipped,
         samples: o.3.clone(),
+        stalled: api.halted().then(|| format!("the read phase was stopped: {} of {} queries answered in {wall:.0} s", all.len(), w.queries.len())),
     }
 }
 
@@ -1192,7 +1351,7 @@ async fn timed_phases(api: Arc<Api>, w: &Workload, o: &RunOpts, probes: &[crate:
     let (head, tail) = split_tail(&w.commands, tail_writes as usize);
     println!("  [{}/{}] write {} commands at concurrency {}", o.app, o.target, head.len(), o.write_concurrency);
     let (write, sh, mut last_ack) = write_phase(api.clone(), head, o.write_concurrency, o.resolve_timeout, STALL_LIMIT, phase_cap(WRITE_CAP_AT_QUARTER, w.meta.scale)).await;
-    println!("    {:.1} cmd/s, p95 {:.1} ms, {} unexpected, {} errors", write.per_s, write.latency.p95_ms, write.unexpected, write.errors);
+    println!("    {:.1} cmd/s, p95 {:.1} ms, {} unexpected, {} errors, {} without an answer in time", write.per_s, write.latency.p95_ms, write.unexpected, write.errors, write.unanswered);
     let mut failure = clash_reason("write", write.capture_clashes, api.clash_at(0).as_ref()).or_else(|| cascade_reason("write", write.skipped_dead_capture, write.lost_captures, write.await_timeouts));
     if let Some(why) = write.stalled.clone() {
         return Phases { write, drain: None, mixed: None, sh, last_ack, failure, stalled: Some(why) };
@@ -1266,6 +1425,7 @@ pub async fn run(cfg: &Config, w: &Workload, o: &RunOpts) -> Result<RunResult> {
         write_concurrency: o.write_concurrency,
         read_concurrency: o.read_concurrency,
         notes: cfg.notes_for(&o.app, &o.target),
+        stores_in_memory: stack::stores_in_memory(),
         ..Default::default()
     };
     if machine::disk_free_gb() < machine::MIN_FREE_GB {
@@ -1278,7 +1438,10 @@ pub async fn run(cfg: &Config, w: &Workload, o: &RunOpts) -> Result<RunResult> {
     let mock_base = format!("http://host.docker.internal:{}", cfg.ports.mock);
     let env = stack::wiring_env(cfg, &o.app, &mock_base)?;
     stack::write_compose(&st, cfg.ports.api, &env)?;
+    let power = machine::PowerWatch::start();
     let outcome = run_stack(cfg, w, o, &st, &env, &mut res).await;
+    res.power_warnings = power.finish();
+    res.noisy |= !res.power_warnings.is_empty();
     println!("  [{}/{}] tear down", o.app, o.target);
     if !o.keep {
         if let Err(e) = stack::down(&st, &["--rmi", "local"]) {
@@ -1404,6 +1567,7 @@ async fn run_stack(cfg: &Config, w: &Workload, o: &RunOpts, st: &Stack, env: &BT
         println!("  [{}/{}] read {} queries at concurrency {}", o.app, o.target, w.queries.len(), o.read_concurrency);
         res.read = read_phase(api.clone(), w, o.read_concurrency).await;
         println!("    {:.1} q/s, p95 {:.1} ms, {} unexpected", res.read.per_s, res.read.latency.p95_ms, res.read.unexpected);
+        res.error = res.error.take().or_else(|| res.read.stalled.clone());
     }
     if let Some((m, task)) = mock {
         res.mock = mock::summary(&m);
@@ -1471,6 +1635,108 @@ mod tests {
         assert!(api.is_dead("next"));
     }
 
+    /// A target whose loan row shows only once its check-out was answered, `delay` after it came in.
+    async fn slow_check_out(delay: Duration) -> String {
+        use axum::{routing::{get, post}, Router};
+        let out = Arc::new(AtomicBool::new(false));
+        let seen = out.clone();
+        let app = Router::new()
+            .route("/check-out", post(move || async move {
+                tokio::time::sleep(delay).await;
+                out.store(true, Ordering::Relaxed);
+                "{\"id\":\"c1\"}"
+            }))
+            .route("/loans", get(move || async move { if seen.load(Ordering::Relaxed) { "{\"items\":[{\"id\":\"L1\",\"copyId\":\"c1\"}],\"total\":1}" } else { "{\"items\":[],\"total\":0}" } }))
+            .route("/return", post(|| async { "{\"id\":\"L1\"}" }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    /// A check-out, and on another key the wait for its loan and the return, with a limit below the check-out's time.
+    async fn lend_and_return(copy_known: bool, after: bool) -> WritePhase {
+        let api = Arc::new(Api::new(&slow_check_out(Duration::from_millis(900)).await, "s", 4).unwrap());
+        let mut out = cmd(1, "copy", "check-out");
+        out.mark = Some("out".into());
+        if copy_known {
+            api.capture("copy", "c1");
+        } else {
+            out.capture = Some("copy".into());
+        }
+        let mut listed = cmd(2, "loan", "");
+        listed.after = if after { vec!["out".into()] } else { vec![] };
+        listed.resolve = Some(crate::workload::Resolve::new("loans?copyId=$copy", 50, "copyId", "$copy", Some("loan")));
+        let mut back = cmd(3, "loan", "return");
+        back.body = serde_json::json!({"id": "$loan"});
+        write_phase(api, &[out, listed, back], 4, Duration::from_millis(400), Duration::from_secs(20), Duration::from_secs(20)).await.0
+    }
+
+    #[tokio::test]
+    async fn a_wait_has_its_whole_limit_after_the_command_it_waits_for_was_answered() {
+        let w = lend_and_return(false, false).await;
+        assert_eq!((w.commands, w.await_timeouts, w.lost_captures), (2, 0, 0), "a name that is not captured yet: {:?}", w.samples);
+        let w = lend_and_return(true, true).await;
+        assert_eq!((w.commands, w.await_timeouts, w.lost_captures), (2, 0, 0), "every name known, the command still unanswered: {:?}", w.samples);
+        let w = lend_and_return(true, false).await;
+        assert_eq!((w.commands, w.await_timeouts, w.lost_captures), (1, 1, 1), "the limit still ends a wait for something that does not come");
+    }
+
+    #[tokio::test]
+    async fn a_command_without_an_answer_in_time_is_unknown_and_counts_what_is_skipped_behind_it() {
+        let base = slow_check_out(Duration::from_secs(3)).await;
+        let api = Arc::new(Api::with_answer_limit(&base, "s", 4, Duration::from_millis(500)).unwrap());
+        let mut out = cmd(1, "a", "check-out");
+        out.capture = Some("copy".into());
+        let mut next = cmd(2, "b", "return");
+        next.body = serde_json::json!({"id": "$copy"});
+        next.mark = Some("back".into());
+        let mut last = cmd(3, "c", "return");
+        last.after = vec!["back".into()];
+        let w = write_phase(api, &[out, next, last, cmd(4, "d", "return")], 4, Duration::from_secs(20), Duration::from_secs(20), Duration::from_secs(20)).await.0;
+        assert_eq!((w.unanswered, w.errors, w.unexpected, w.skipped_behind_unanswered, w.ok), (1, 0, 0, 2, 1), "{:?}", w.samples);
+        let r = RunResult { boot_s: 3.0, verify_pass: true, write: w, ..Default::default() };
+        assert_eq!((r.exit_code(), r.failures().len()), (1, 1));
+        assert!(r.failures()[0].contains("unknown") && r.failures()[0].contains("2 commands"), "{:?}", r.failures());
+
+        let closed = Arc::new(Api::new("http://127.0.0.1:1", "s", 4).unwrap());
+        let w = write_phase(closed, &[cmd(1, "a", "x")], 4, Duration::from_secs(20), Duration::from_secs(20), Duration::from_secs(20)).await.0;
+        assert_eq!((w.unanswered, w.errors), (0, 1), "a request that never left is an error");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_phase_ends_and_names_what_it_waited_for() {
+        let base = slow_check_out(Duration::from_secs(60)).await;
+        let api = Arc::new(Api::new(&base, "s", 4).unwrap());
+        api.capture("copy", "c1");
+        let mut listed = cmd(7, "loan", "");
+        listed.resolve = Some(crate::workload::Resolve::new("loans?copyId=$copy", 50, "copyId", "$copy", Some("loan")));
+        let mut back = cmd(8, "b", "return");
+        back.body = serde_json::json!({"id": "$loan"});
+        let w = write_phase(api, &[listed, back], 4, Duration::from_secs(60), Duration::from_secs(1), Duration::from_secs(60)).await.0;
+        let why = w.stalled.unwrap();
+        for part in ["1 for a row on the read side", "#7", "loans?copyId=$copy", "1 for an earlier command", "#8", ": loan)"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_that_names_nothing_or_answers_wrong_frees_whoever_waits_for_it() {
+        let base = slow_check_out(Duration::ZERO).await;
+        for path in ["check-out", "nowhere"] {
+            let api = Arc::new(Api::new(&base, "s", 4).unwrap());
+            let mut first = cmd(1, "a", path);
+            first.expect = 201;
+            first.mark = Some("done".into());
+            let mut next = cmd(2, "b", "return");
+            next.after = vec!["done".into()];
+            let w = write_phase(api, &[first, next], 4, Duration::from_secs(20), Duration::from_secs(20), Duration::from_secs(20)).await.0;
+            assert_eq!((w.commands, w.skipped_dead_capture, w.stalled), (1, 1, None), "{path}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_stall_guard_halts_only_after_a_quiet_limit() {
         let api = api();
@@ -1501,7 +1767,7 @@ mod tests {
         }
         assert!(api.halted() && api.capped.load(Ordering::Relaxed));
         let why = halt_reason(&api, cap, 120.0, 240, 9756, 0, 0);
-        assert_eq!(why, "too slow: 240 of 9756 commands answered in 120 s, 2.00 cmd/s (cap 120 s)");
+        assert_eq!(why, "too slow: 240 of 9756 commands answered in 120 s, 2.00 cmd/s (cap 120 s); no command waits");
         g.abort();
     }
 
@@ -1524,6 +1790,30 @@ mod tests {
         assert!(why.starts_with("ambiguous await or duplicate rows in the write phase: 2 "), "{why}");
         assert!(!why.contains("bench bug"), "{why}");
         assert!(why.contains("copy-1") && why.contains("POLICY") && why.contains("EXTRA"), "{why}");
+    }
+
+    #[test]
+    fn a_run_fails_on_every_kind_of_wrong_answer_and_only_then() {
+        let good = || RunResult { boot_s: 3.0, verify_pass: true, verify: vec![CheckResult { name: "rows".into(), pass: true, ..Default::default() }], mixed: Some(MixedPhase::default()), ..Default::default() };
+        assert_eq!((good().exit_code(), good().failures()), (0, vec![]));
+        let wrong: [fn(&mut RunResult); 9] = [
+            |r| r.error = Some("stalled".into()),
+            |r| r.verify[0].pass = false,
+            |r| r.verify_pass = false,
+            |r| r.write.unexpected = 1,
+            |r| r.write.await_timeouts = 1,
+            |r| r.read.unexpected = 1,
+            |r| r.read.errors = 1,
+            |r| r.mixed.as_mut().unwrap().write_unexpected = 1,
+            |r| r.mixed.as_mut().unwrap().read_errors = 1,
+        ];
+        for (n, f) in wrong.iter().enumerate() {
+            let mut r = good();
+            f(&mut r);
+            assert_eq!((r.exit_code(), r.failures().len()), (1, 1), "case {n}");
+        }
+        let unbooted = RunResult { error: Some("api not ready".into()), ..Default::default() };
+        assert_eq!(unbooted.exit_code(), 2);
     }
 
     #[test]

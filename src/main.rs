@@ -84,10 +84,18 @@ struct RunArgs {
     /// Outbound mock port instead of bench.yaml's.
     #[arg(long)]
     mock_port: Option<u16>,
+    /// Names the stack dir and compose project (`<prefix>-<app>-<target>`) instead of the port.
+    #[arg(long)]
+    stack_prefix: Option<String>,
+    /// Keep the data of the stores in memory (folders of /dev/shm) instead of on the disk. They survive a restart of a
+    /// store and go with the stack. The speeds of such a run do not compare with others, and the result says so.
+    #[arg(long)]
+    stores_in_memory: bool,
 }
 
 impl RunArgs {
-    fn apply_ports(&self, cfg: &mut Config) {
+    fn apply(&self, cfg: &mut Config) {
+        stack::keep_stores_in_memory(self.stores_in_memory);
         cfg.ports.api = self.port.unwrap_or(cfg.ports.api);
         cfg.ports.mock = self.mock_port.unwrap_or(cfg.ports.mock);
     }
@@ -102,7 +110,8 @@ enum Cmd {
         #[command(flatten)]
         workload: WorkloadArgs,
     },
-    /// One timed run of one app on one target.
+    /// One timed run of one app on one target. Exit code 0 when every check passes, 1 on a failed check,
+    /// 2 when the stack could not be built or booted.
     Run {
         #[arg(long)]
         app: String,
@@ -111,7 +120,7 @@ enum Cmd {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// apps x targets x repeats, one stack at a time, then the report.
+    /// apps x targets x repeats, one stack at a time, then the report. The exit code is the worst of its runs.
     Matrix {
         #[arg(long, default_value = "all")]
         apps: String,
@@ -152,16 +161,25 @@ enum Cmd {
     Conform {
         #[arg(long)]
         target: String,
-        /// Comma list of apps (todo, directory, search, library).
-        #[arg(long, default_value = "directory,library,search")]
-        app: String,
+        /// Comma list of apps, or `all` (todo, directory, search, library, external-systems; with `contract` or ids of the
+        /// catalog every app they run on). Default: directory, library, search and external-systems, or the apps of the chosen ids.
+        #[arg(long)]
+        app: Option<String>,
         /// Comma list of checks: concurrency, narrowing (with read-model indexes), duplicate-create,
         /// lost-race, health, restart, odd-inputs. `contract` adds the family contract checks
         /// (health-shape, role-split, exactly-once, halt-counting, halt-health, halt-event, cursor-replay, crash-count, reaction-refusal, pm-outbox,
         /// self-restart, store-restart, search-recheck, facets, readiness, feed-outage, config-errors,
-        /// halt-durable, pm-repair, foreign-events), which also run by name.
-        #[arg(long, default_value = "concurrency,narrowing,duplicate-create,lost-race,health,restart,odd-inputs")]
-        checks: String,
+        /// halt-durable, pm-repair, foreign-events, page-total, stall-bound, halt-list-cap,
+        /// pm-timer-without-position, pm-send-halts-instance-only, feed-transport-cut, pm-concurrent-steps), which also run by name,
+        /// and every black-box id of the family test catalog. `catalog` means only those ids; each runs by its id.
+        #[arg(long)]
+        checks: Option<String>,
+        /// Only the catalog ids of these proposals (0007, 1002, ...); may be repeated.
+        #[arg(long, value_delimiter = ',')]
+        proposal: Vec<String>,
+        /// The tiers of the catalog to run: core, full; may be repeated. A full test not asked for is skipped.
+        #[arg(long, value_delimiter = ',', default_value = "core")]
+        tier: Vec<String>,
         #[arg(long, default_value_t = 18170)]
         port: u16,
         #[arg(long, default_value_t = 18179)]
@@ -188,6 +206,10 @@ enum Cmd {
         /// runs of one app and target on different ports never share a stack.
         #[arg(long, default_value = "conform")]
         stack_prefix: String,
+        /// Keep the data of the stores in memory (folders of /dev/shm) instead of on the disk. They survive a restart of a
+        /// store and go with the stack. The speeds of such a run do not compare with others, and the result says so.
+        #[arg(long)]
+        stores_in_memory: bool,
     },
     /// Generate one app for one target into its stack dir and print the compose path (no build, no boot).
     Prepare {
@@ -220,7 +242,7 @@ fn opts(app: &str, target: &str, repeat: u32, repeats_planned: u32, r: &RunArgs)
         catchup_timeout: Duration::from_secs(r.catchup_timeout_s),
         resolve_timeout: Duration::from_secs(r.resolve_timeout_s),
         boot_timeout: Duration::from_secs(r.boot_timeout_s),
-        stack_prefix: r.port.map(|p| format!("p{p}")),
+        stack_prefix: r.stack_prefix.clone().or(r.port.map(|p| format!("p{p}"))),
     })
 }
 
@@ -309,9 +331,9 @@ fn write_summary(dir: &Path, runs: &[RunResult]) -> Result<()> {
         .iter()
         .map(|r| {
             serde_json::json!({
-                "app": r.app, "target": r.target, "repeat": r.repeat, "repeats_planned": r.repeats_planned, "noisy": r.noisy, "verify_pass": r.verify_pass, "error": r.error,
+                "app": r.app, "target": r.target, "repeat": r.repeat, "repeats_planned": r.repeats_planned, "noisy": r.noisy, "stores_in_memory": r.stores_in_memory, "power": r.machine_before.power, "power_warnings": r.power_warnings, "verify_pass": r.verify_pass, "error": r.error,
                 "build_s": r.build_s, "boot_s": r.boot_s, "write_per_s": r.write.per_s, "write_p95_ms": r.write.latency.p95_ms,
-                "unexpected": r.write.unexpected + r.write.errors + r.write.await_timeouts, "catchup_s": r.catchup_s,
+                "unexpected": r.write.unexpected + r.write.errors + r.write.unanswered + r.write.await_timeouts, "catchup_s": r.catchup_s,
                 "drain_s": r.drain.as_ref().and_then(|d| d.drain_s), "projection_per_s": r.drain.as_ref().and_then(|d| d.projection_per_s),
                 "read_per_s": r.read.per_s, "read_p95_ms": r.read.latency.p95_ms,
                 "mixed_read_p95_ms": r.mixed.as_ref().map(|m| m.read_latency.p95_ms), "mixed_write_per_s": r.mixed.as_ref().map(|m| m.write_per_s),
@@ -344,6 +366,15 @@ fn newest_results(cfg: &Config) -> Result<PathBuf> {
     dirs.pop().context("no results folder yet")
 }
 
+/// Names what went wrong and ends the process with the code of the run.
+fn end(code: i32, wrong: &[String]) -> ! {
+    for w in wrong {
+        println!("failed: {}", w.chars().take(400).collect::<String>());
+    }
+    println!("exit code {code}");
+    std::process::exit(code)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tokio::spawn(async {
@@ -368,19 +399,27 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Run { app, target, run } => {
-            run.apply_ports(&mut cfg);
+            run.apply(&mut cfg);
             let wl = workload_for(&cfg, &app, &run.workload)?;
             let dir = results_dir(&cfg, &run.label);
-            let r = driver::run(&cfg, &wl, &opts(&app, &target, 1, 1, &run)?).await?;
+            let o = opts(&app, &target, 1, 1, &run)?;
+            let r = match driver::run(&cfg, &wl, &o).await {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("not started: {e:#}\nexit code 2");
+                    std::process::exit(2);
+                }
+            };
             let p = save_result(&dir, &r)?;
             println!("result: {}{}", p.display(), r.error.as_ref().map(|e| format!("\nerror: {e}")).unwrap_or_default());
             let runs = load_results(&dir)?;
             write_summary(&dir, &runs)?;
             println!("report: {}", write_report(&cfg, &runs, &dir.file_name().unwrap().to_string_lossy(), None)?.display());
+            end(r.exit_code(), &r.failures());
         }
         Cmd::Matrix { apps: a, targets: t, repeats, skip_failed_from, resume, order, run } => {
-            run.apply_ports(&mut cfg);
-            let app_list = pick_list(&a, cfg.apps.keys().cloned());
+            run.apply(&mut cfg);
+            let app_list = pick_list(&a, cfg.apps.iter().filter(|(_, v)| !v.conform_only).map(|(k, _)| k.clone()));
             let target_list = pick_list(&t, cfg.targets.keys().cloned());
             let dir = results_dir(&cfg, &run.label);
             let failed_before: std::collections::BTreeMap<(String, String), String> = match &skip_failed_from {
@@ -397,6 +436,7 @@ async fn main() -> Result<()> {
             let runs_planned = plan(&app_list, &target_list, repeats, order);
             let total = runs_planned.len();
             let label = dir.file_name().unwrap().to_string_lossy().to_string();
+            let mut code = 0;
             let mut workloads: std::collections::BTreeMap<String, workload::Workload> = std::collections::BTreeMap::new();
             for (n, (app, target, rep)) in runs_planned.iter().enumerate() {
                 let n = n + 1;
@@ -404,6 +444,9 @@ async fn main() -> Result<()> {
                     workloads.insert(app.clone(), workload_for(&cfg, app, &run.workload)?);
                 }
                 let wl = &workloads[app];
+                if failed_before.contains_key(&(app.clone(), target.clone())) {
+                    code = code.max(1);
+                }
                 if let Some(why) = failed_before.get(&(app.clone(), target.clone())) {
                     if *rep == 1 {
                         let r = driver::RunResult { app: app.clone(), target: target.clone(), repeat: 1, repeats_planned: repeats, workload: wl.meta.clone(), notes: cfg.notes_for(app, target), error: Some(format!("not timed: the {} run failed: {why}", skip_failed_from.as_deref().unwrap_or(""))), ..Default::default() };
@@ -414,7 +457,9 @@ async fn main() -> Result<()> {
                     }
                     continue;
                 }
-                if resume && dir.join(format!("{app}__{target}__r{rep}.json")).is_file() {
+                let kept = dir.join(format!("{app}__{target}__r{rep}.json"));
+                if resume && kept.is_file() {
+                    code = code.max(serde_json::from_slice::<RunResult>(&std::fs::read(&kept)?)?.exit_code());
                     println!("== run {n}/{total}: {app} on {target}, repeat {rep}: done before, kept");
                     continue;
                 }
@@ -422,12 +467,17 @@ async fn main() -> Result<()> {
                 match driver::run(&cfg, wl, &opts(app, target, *rep, repeats, &run)?).await {
                     Ok(r) => {
                         let p = save_result(&dir, &r)?;
-                        println!("   {} {}", if r.verify_pass && r.error.is_none() { "ok" } else { "FAILED" }, p.display());
-                        if let Some(e) = &r.error {
-                            println!("   error: {}", e.lines().next().unwrap_or(""));
+                        let wrong = r.failures();
+                        code = code.max(r.exit_code());
+                        println!("   {} {}", if wrong.is_empty() { "ok" } else { "FAILED" }, p.display());
+                        for w in &wrong {
+                            println!("   {}", w.chars().take(400).collect::<String>());
                         }
                     }
-                    Err(e) => println!("   not started: {e:#}"),
+                    Err(e) => {
+                        code = 2;
+                        println!("   not started: {e:#}");
+                    }
                 }
                 let runs = load_results(&dir).unwrap_or_default();
                 write_summary(&dir, &runs)?;
@@ -436,6 +486,7 @@ async fn main() -> Result<()> {
             let runs = load_results(&dir)?;
             println!("summary: {}", dir.join("summary.json").display());
             println!("report: {}", write_report(&cfg, &runs, &dir.file_name().unwrap().to_string_lossy(), None)?.display());
+            end(code, &[]);
         }
         Cmd::Report { results, planned_repeats } => {
             let (runs, label) = match results.as_deref() {
@@ -448,15 +499,25 @@ async fn main() -> Result<()> {
             };
             println!("{}", write_report(&cfg, &runs, &label, planned_repeats)?.display());
         }
-        Cmd::Conform { target, app, checks, port, mock_port, min_rows, max_rows, seed_budget_s, source, keep, boot_timeout_s, label, stack_prefix } => {
-            // `contract` stands for every family contract check; `all` stays the level 2 checks.
-            let checks: Vec<String> = pick_list(&checks, conform::CHECKS.iter().map(|s| s.to_string()))
-                .into_iter()
-                .flat_map(|c| if c == "contract" { conform::CONTRACT.iter().map(|s| s.to_string()).collect() } else { vec![c] })
-                .collect();
-            if let Some(bad) = checks.iter().find(|c| !conform::CHECKS.contains(&c.as_str()) && !conform::CONTRACT.contains(&c.as_str())) {
-                bail!("unknown check `{bad}` (known: {}, contract, {})", conform::CHECKS.join(", "), conform::CONTRACT.join(", "));
+        Cmd::Conform { target, app, checks, proposal, tier, port, mock_port, min_rows, max_rows, seed_budget_s, source, keep, boot_timeout_s, label, stack_prefix, stores_in_memory } => {
+            stack::keep_stores_in_memory(stores_in_memory);
+            let named = checks.as_deref().is_some_and(|c| c != "all");
+            let checks = checks.unwrap_or(if proposal.is_empty() { "all" } else { "catalog" }.into());
+            let checks: Vec<String> = pick_list(&checks, conform::CHECKS.iter().map(|s| s.to_string()));
+            let known = |c: &str| conform::CHECKS.contains(&c) || conform::CONTRACT.contains(&c) || conform::GROUPS.contains(&c) || conform::catalog_ids().any(|i| i == c);
+            if let Some(bad) = checks.iter().find(|c| !known(c)) {
+                bail!("unknown check `{bad}` (known: {}, {}, {}, and the ids of blueprint/tests.json)", conform::CHECKS.join(", "), conform::GROUPS.join(", "), conform::CONTRACT.join(", "));
             }
+            if let Some(bad) = tier.iter().find(|t| !["core", "full"].contains(&t.as_str())) {
+                bail!("--tier is core or full, not {bad}");
+            }
+            let selection = conform::Selection::load(&cfg, &proposal, &tier)?;
+            let listed = selection.apps(&checks);
+            let app_list = match &app {
+                Some(a) => pick_list(a, if listed.is_empty() { conform::ALL_APPS.iter().map(|s| s.to_string()).collect::<Vec<_>>() } else { listed }.into_iter()),
+                None if listed.is_empty() => conform::DEFAULT_APPS.iter().map(|s| s.to_string()).collect(),
+                None => listed,
+            };
             let source = match source.as_str() {
                 "generate" => Source::Generate,
                 "example" => Source::Example,
@@ -466,9 +527,9 @@ async fn main() -> Result<()> {
             let dir = cfg.data().join("results").join(&label);
             std::fs::create_dir_all(&dir)?;
             let mut reports = Vec::new();
-            for a in pick_list(&app, ["todo", "directory", "search", "library"].iter().map(|s| s.to_string())) {
+            for a in app_list {
                 println!("== conform {a} on {target}");
-                let o = conform::Opts { app: a.clone(), target: target.clone(), api_port: port, mock_port, keep, source, checks: checks.clone(), min_rows, max_rows, seed_budget: Duration::from_secs(seed_budget_s), boot_timeout: Duration::from_secs(boot_timeout_s), prefix: stack_prefix.clone() };
+                let o = conform::Opts { app: a.clone(), target: target.clone(), api_port: port, mock_port, keep, source, checks: checks.clone(), selection: selection.clone(), min_rows, max_rows, seed_budget: Duration::from_secs(seed_budget_s), boot_timeout: Duration::from_secs(boot_timeout_s), prefix: stack_prefix.clone() };
                 let r = match conform::run(&cfg, &o).await {
                     Ok(r) => r,
                     Err(e) => conform::Report { app: a.clone(), target: target.clone(), error: Some(format!("{e:#}")), ..Default::default() },
@@ -479,7 +540,7 @@ async fn main() -> Result<()> {
                 }
                 reports.push(r);
             }
-            println!("\nlevel 2 on {target} (reports in {}):", dir.display());
+            println!("\nlevel 2 on {target} (reports in {}){}:", dir.display(), if stores_in_memory { ", stores in memory" } else { "" });
             println!("  {:10} {:20} {:7} {:>8}  failed checks", "app", "check", "result", "secs");
             for r in &reports {
                 if r.error.is_some() {
@@ -490,7 +551,20 @@ async fn main() -> Result<()> {
                 }
                 println!("  {:10} {:20} {:7} {:>8.1}  (build {:.0} s, boot {:.0} s, processes {})", r.app, "= total", r.verdict(), r.total_s, r.build_s, r.boot_s, r.process_shape);
             }
-            let code = if reports.iter().any(|r| r.error.is_some()) { 2 } else if reports.iter().all(|r| r.passed()) { 0 } else { 1 };
+            let tally = conform::Tally::of(&reports, if named || !proposal.is_empty() { &checks } else { &[] });
+            println!("\nper check: {} pass, {} fail, {} skip of {}; per check run: {} pass, {} fail, {} skip", tally.passed.len(), tally.failed.len(), tally.skipped.len(), tally.passed.len() + tally.failed.len() + tally.skipped.len(), tally.runs[0], tally.runs[1], tally.runs[2]);
+            for (name, why) in &tally.skipped {
+                println!("  skipped {name}: {why}");
+            }
+            if !tally.unrun.is_empty() {
+                println!("  selected but not run: {}", tally.unrun.join(", "));
+            }
+            let uncovered = selection.without_check();
+            if checks.iter().any(|c| conform::GROUPS.contains(&c.as_str())) && !uncovered.is_empty() {
+                println!("  in the catalog, but without a check in this bench: {}", uncovered.join(", "));
+            }
+            let code = tally.exit_code();
+            println!("exit code {code}");
             std::process::exit(code);
         }
         Cmd::Machine => println!("{}", serde_json::to_string_pretty(&machine::snapshot())?),

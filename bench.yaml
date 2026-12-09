@@ -16,6 +16,7 @@ apps:
     model: esdm-2-symfony/examples/todo/model
   orders:
     model: esdm-2-symfony/examples/orders/model
+    authoring: esdm-2-symfony/examples/orders/authoring
   manufacturing:
     model: esdm-2-symfony/examples/manufacturing/model
   directory:
@@ -32,6 +33,14 @@ apps:
   library:
     model: esdm-extensions/examples/library/model
     wiring: esdm-extensions/examples/library/external-systems
+  # Only for `conform`: the C4 scenario of proposal 0002 runs on it.
+  feel:
+    model: esdm-extensions/examples/0002-feel/model
+    conform_only: true
+  # Only for `conform`: rules of an aggregate, commands bound to a boundary, several commands of one policy.
+  courses:
+    model: esdm-extensions/examples/courses/model
+    conform_only: true
 
 # `generate` runs in a fresh app dir under data/stacks/ holding esdmgen.yaml, model/ and the
 # wiring as external-systems/. Placeholders: {repo} {appdir} {generator}. `example` names the

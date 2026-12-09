@@ -2,8 +2,10 @@
 //! F1 to F9 on a running app. HTTP, Docker and the stores only, the same scenario on every target.
 
 use super::*;
+use chrono::{DateTime, Utc};
 
 mod family;
+pub use family::catalog;
 
 pub const CHECKS: &[&str] = &[
     "health-shape",
@@ -29,6 +31,10 @@ pub const CHECKS: &[&str] = &[
     "page-total",
     "stall-bound",
     "halt-list-cap",
+    "pm-timer-without-position",
+    "pm-send-halts-instance-only",
+    "feed-transport-cut",
+    "pm-concurrent-steps",
 ];
 
 pub struct Ctx<'a> {
@@ -72,7 +78,7 @@ pub fn describe(name: &str) -> (&'static str, &'static str) {
         ),
         "search-recheck" => ("F8", "a search page that returns a row which no longer matches the filter, or a vanished row"),
         "facets" => ("F7; 0009 E4", "a facet that counts a value which is not a string"),
-        "readiness" => ("family readiness rule; 0004", "/_dev/catalog answering 200 before every server process listens or before a command can be served"),
+        "readiness" => ("R9-8; 1002", "/health/ready answering 200 before every server process listens or before a command can be served"),
         "health-shape" => ("D10; 1002 section 3; 1001 sections 2 (M16) and 4", "a /health without the D10 keys or entry shapes, missing store keys, subscription ids that do not follow the model"),
         "role-split" => ("D1; 1001 M16", "api and worker not one image in two roles, subscriptions running in the api, /health answered from memory instead of the store, a role that dies with the other"),
         "feed-outage" => ("D3; 1002 sections 1 and 10", "a feed that ends, halts or stays silent when the event store goes away, a read error not shown as retrying read-after, a worker that exits on it"),
@@ -95,12 +101,36 @@ pub fn describe(name: &str) -> (&'static str, &'static str) {
             "blueprint HALTED_LIST_CAP; 1001 M11",
             "/health listing more than 100 halted process instances, or unsorted, and `ops status` not listing every one",
         ),
+        "pm-timer-without-position" => (
+            "blueprint R6-2f",
+            "a due timer that never fires on an instance stored without a `position`, because the step's guard matches -1 exactly",
+        ),
+        "pm-send-halts-instance-only" => (
+            "blueprint R6-6; error table (section 2)",
+            "a failing process-manager command that halts or stops the whole subscription, is dropped or retried for ever instead of halting its instance after 3 sends",
+        ),
+        "feed-transport-cut" => (
+            "blueprint R6-7; 1002 sections 1 and 16",
+            "a feed connection that breaks on the request or in the middle of its answer and is counted as a failure, halts the subscription or loses events",
+        ),
+        "pm-concurrent-steps" => (
+            "blueprint R6-1, R6-2 and R6-3",
+            "two workers stepping one instance, where a stale write drops a queued command or sends one twice",
+        ),
         _ => ("", ""),
     }
 }
 
+/// The checks that run on every app; the others need `library`.
+const ANY_APP: &[&str] = &["facets", "readiness", "health-shape"];
+
+/// The checks of the group `contract` on this app: an id of the catalog stands for the check that is its test.
+pub fn group(app: &str) -> Vec<&'static str> {
+    CHECKS.iter().copied().filter(|c| (app == "library" || ANY_APP.contains(c)) && !catalog::NAMED.iter().any(|n| n.0 == *c)).collect()
+}
+
 pub async fn run(name: &str, cx: &Ctx<'_>) -> Outcome {
-    if cx.app != "library" && !["facets", "readiness", "health-shape"].contains(&name) {
+    if cx.app != "library" && !ANY_APP.contains(&name) && name != "feed-transport-cut" {
         return skip("needs a policy, a process manager and a searched read model: run it with --app library");
     }
     let res = match name {
@@ -127,6 +157,10 @@ pub async fn run(name: &str, cx: &Ctx<'_>) -> Outcome {
         "page-total" => family::page_total(cx).await,
         "stall-bound" => family::stall_bound(cx).await,
         "halt-list-cap" => family::halt_list_cap(cx).await,
+        "pm-timer-without-position" => family::pm_timer_without_position(cx).await,
+        "pm-send-halts-instance-only" => family::pm_send_halts_instance_only(cx).await,
+        "feed-transport-cut" => family::feed_transport_cut(cx).await,
+        "pm-concurrent-steps" => family::pm_concurrent_steps(cx).await,
         other => Err(anyhow!("unknown contract check {other}")),
     };
     res.unwrap_or_else(|e| verdict(vec![format!("harness: {e:#}")], vec![]))
@@ -280,6 +314,7 @@ fn states(st: &Stack) -> String {
 /// A fresh stack: every check starts from empty stores, so one check never decides another.
 async fn reset(cx: &Ctx<'_>) -> Result<()> {
     let _ = stack::down(cx.st, &[]);
+    stack::track(cx.st);
     stack::compose(cx.st, &["up", "-d"], false)?;
     ready(cx, cx.boot_timeout).await
 }
@@ -291,7 +326,7 @@ async fn ready(cx: &Ctx<'_>, timeout: Duration) -> Result<()> {
     let start = Instant::now();
     let mut good = 0;
     while good < 3 && start.elapsed() < Duration::from_secs(30) {
-        match cx.api.get("_dev/catalog").await {
+        match cx.api.get("health").await {
             Ok(a) if a.status == 200 => good += 1,
             _ => {
                 good = 0;
@@ -531,11 +566,62 @@ impl RowPoison {
 
     /// How often the store refused the slow poison row since `since`, from the store's own log.
     fn refusals(&self, container: &str, since: &str) -> usize {
-        let log = logs_since(container, since);
+        self.refusals_in(&logs_since(container, since))
+    }
+
+    fn refusals_in(&self, log: &str) -> usize {
         match self {
-            RowPoison::Mongo { rels, .. } => count_mongo_refusals(&log, rels),
+            RowPoison::Mongo { rels, .. } => count_mongo_refusals(log, rels),
             RowPoison::Pg { .. } => log.lines().filter(|l| l.contains("ct-poison-fail")).count(),
         }
+    }
+
+    /// When the store refused the slow poison row since `since`. On a busy machine Docker gets a line late, so
+    /// its time counts only where the line has none of its own.
+    fn refusal_times(&self, container: &str, since: &str) -> Result<Vec<DateTime<Utc>>> {
+        self.times_in(&docker(&["logs", "--timestamps", "--since", since, container])?)
+    }
+
+    fn times_in(&self, log: &str) -> Result<Vec<DateTime<Utc>>> {
+        log.lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(_, line)| self.refusals_in(line) == 1)
+            .map(|(docker_time, line)| {
+                let own = serde_json::from_str::<Value>(line).ok().and_then(|v| v.pointer("/t/$date").and_then(Value::as_str).map(String::from));
+                let at = own.as_deref().unwrap_or(docker_time);
+                Ok(DateTime::parse_from_rfc3339(at).with_context(|| format!("no time in the log: {at}"))?.to_utc())
+            })
+            .collect()
+    }
+
+    /// Whether the store still works on a write to the poisoned relations, also one whose client is gone.
+    fn busy(&self, stores: &Stores) -> Result<bool> {
+        let out = match self {
+            RowPoison::Mongo { svc, rels } => {
+                let js = format!(
+                    "print('open=' + db.getSiblingDB('admin').aggregate([{{$currentOp:{{allUsers:true}}}},{{$match:{{active:true, ns:{{$in:{}}}, op:{{$nin:['query','getmore']}}}}}}]).toArray().length)",
+                    json!(rels)
+                );
+                stores.exec(svc, &["mongosh", "--quiet", "--eval", &js])?
+            }
+            RowPoison::Pg { pg, .. } => psql(stores, pg, "SELECT 'open=' || count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'")?,
+        };
+        let n = out.split("open=").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok());
+        n.map(|n| n > 0).ok_or_else(|| anyhow!("the store did not say what it works on: {}", brief(&out, 300)))
+    }
+
+    /// Waits until the store has answered every write it holds: two looks in a row without one.
+    async fn settled(&self, stores: &Stores) -> Result<()> {
+        let start = Instant::now();
+        let mut quiet = 0;
+        while quiet < 2 {
+            if start.elapsed() > Duration::from_secs(90) {
+                bail!("the store still works on a poisoned write 90 s after its worker was killed");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            quiet = if self.busy(stores)? { 0 } else { quiet + 1 };
+        }
+        Ok(())
     }
 }
 
@@ -590,12 +676,11 @@ async fn store_event_of(cx: &Ctx<'_>, e: &Esdb, tag: &str, event_label: &str) ->
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter_map(|v| v.get("payload").cloned())
-        .filter(|p| {
+        .rfind(|p| {
             let is_match = p.get("type").and_then(Value::as_str).is_some_and(|t| label_is(&label(t), event_label));
             let is_ours = slug_of(p).is_some_and(|s| s.starts_with(&needle));
             is_match && is_ours
-        })
-        .last();
+        });
     Ok(found)
 }
 
@@ -858,6 +943,7 @@ async fn repeated(cx: &Ctx<'_>, query: &str, field: &str) -> Vec<(String, usize)
 
 /// Kills the whole app eight times under load, so each kill meets reactions between their store write and
 /// their cursor move. Afterwards each title has one first copy, each check-out one loan, each loan one fee.
+// blueprint-test: R5-1.kills-under-load-lose-and-repeat-nothing
 async fn exactly_once(cx: &Ctx<'_>) -> Result<Outcome> {
     reset(cx).await?;
     let mut problems = Vec::new();
@@ -1032,15 +1118,15 @@ async fn halt_counting(cx: &Ctx<'_>) -> Result<Outcome> {
         return Ok(verdict(problems, info));
     }
     let mut outages = 0;
-    let mut halted_at: Option<usize> = None;
-    let mut real = 0;
+    let mut halt_seen: Option<DateTime<Utc>> = None;
     // What /health/subscriptions said about the stuck event, each change once, with the real failures so far.
     let mut seen: Vec<String> = Vec::new();
     let began = Instant::now();
     'attempts: for k in 1..=3usize {
         let start = Instant::now();
+        let outage_due;
         loop {
-            real = poison.refusals(&store, &since);
+            let real = poison.refusals(&store, &since);
             if let Some((200, body, _)) = get_json(cx, "health/subscriptions", Duration::from_secs(5)).await {
                 for e in body.get("subscriptions").and_then(Value::as_array).into_iter().flatten().filter(|e| e.get("state").and_then(Value::as_str) != Some("running")) {
                     let line = format!(
@@ -1052,12 +1138,17 @@ async fn halt_counting(cx: &Ctx<'_>) -> Result<Outcome> {
                     if seen.last().is_none_or(|l| !l.ends_with(&line)) && seen.len() < 14 {
                         seen.push(format!("{:.0} s, {real} real: {line}", began.elapsed().as_secs_f64()));
                     }
-                    if halted_at.is_none() && e.get("state").and_then(Value::as_str) == Some("halted") {
-                        halted_at = Some(real.max(poison.refusals(&store, &since)));
+                    if halt_seen.is_none() && e.get("state").and_then(Value::as_str) == Some("halted") {
+                        halt_seen = Some(Utc::now());
                     }
                 }
             }
-            if real >= k || halted_at.is_some_and(|r| r < 3) {
+            // The log can lag behind the halt: the failures before it are counted at the end.
+            if halt_seen.is_some() {
+                break 'attempts;
+            }
+            if real >= k {
+                outage_due = k < 3 && real == k;
                 break;
             }
             if start.elapsed() >= Duration::from_secs(150) {
@@ -1066,10 +1157,7 @@ async fn halt_counting(cx: &Ctx<'_>) -> Result<Outcome> {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        if halted_at.is_some_and(|r| r < 3) {
-            break;
-        }
-        if k < 3 && real == k {
+        if outage_due {
             // The store goes away before the next attempt can fail for real: it meets a dead store.
             docker(&["kill", &store])?;
             tokio::time::sleep(Duration::from_secs(8)).await;
@@ -1096,47 +1184,28 @@ async fn halt_counting(cx: &Ctx<'_>) -> Result<Outcome> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
-        if entry.is_some() && halted_at.is_none() {
-            halted_at = Some(poison.refusals(&store, &since));
+        if entry.is_some() && halt_seen.is_none() {
+            halt_seen = Some(Utc::now());
         }
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        real = poison.refusals(&store, &since);
+        let met = family::refusals_around_halt(halt_seen.unwrap_or(DateTime::<Utc>::MAX_UTC), family::HALT_WATCHED, || poison.refusal_times(&store, &since)).await?;
+        info.push(format!("real failures in the store's log: {} until the halt showed, {} after it", met.0, met.1));
         let now = halted_subscriptions(cx).await.unwrap_or_default();
-        match halted_at {
-            Some(r) if r < 3 => problems.push(format!(
-                "F2: the subscription halted after {r} real failures and {outages} store outages: a transient failure counted as an attempt. Entry: {}",
-                entry.clone().or_else(|| now.first().cloned()).unwrap_or(Value::Null)
-            )),
-            None => problems.push(format!(
-                "F2: {real} real failures, no halt in /health/subscriptions 60 s after the third: a transient failure reset the count, or nothing halts ({})",
-                states(cx.st)
-            )),
-            Some(_) => {}
-        }
-        if real > 3 {
-            problems.push(format!("F2: the store refused the row {real} times, expected exactly 3 real attempts before the halt (and none after it)"));
-        }
+        let shown = now.first().or(entry.as_ref());
+        problems.extend(family::halt_counting_problems(halt_seen.is_some(), met, outages, shown.and_then(|e| e.get("attempts")).and_then(Value::as_u64)));
         if now.len() > 1 {
             problems.push(format!("more than one subscription halted: {}", Value::Array(now.clone())));
         }
-        if let Some(e) = now.first().or(entry.as_ref()) {
+        if let Some(e) = shown {
             info.push(format!("halted entry: {e}"));
             if let Err(x) = subscription_shape(e) {
                 problems.push(format!("1002 section 3: the halted entry has the wrong shape ({x}): {e}"));
             }
-            let attempts = e.get("attempts").and_then(Value::as_u64);
-            if halted_at.is_some_and(|r| r >= 3) && attempts != Some(3) {
-                problems.push(format!(
-                    "F2: the halt came with the third real failure, but its entry reads attempts {} after 3 real failures and {outages} store outages, expected 3 (tries that met a dead store are counted as attempts)",
-                    attempts.map(|a| a.to_string()).unwrap_or_else(|| "null".into())
-                ));
-            }
         }
-        if halted_at.is_some() && now.is_empty() {
+        if halt_seen.is_some() && now.is_empty() {
             problems.push("the halt was shown and then vanished from /health/subscriptions without a restart".into());
         }
     }
-    info.push(format!("real failures counted in the store's log: {real}; services: {}", states(cx.st)));
+    info.push(format!("services: {}", states(cx.st)));
     // The fix and a restart keep the halt; `ops retry` resumes at the event it stopped on.
     poison.remove(&stores)?;
     let ids = kill_app(cx.st)?;
@@ -1579,9 +1648,17 @@ async fn probe(cx: &Ctx<'_>, tag: &str, n: usize, with_title: bool) -> Vec<Strin
     };
     let blocked = reader_status("blocked").await;
     // Where the chain stopped says which subscription is silent.
-    let loans = all_rows(cx, &format!("circulation/list-loans?copyId={copy}")).await;
-    let fines = all_rows(cx, &format!("fines/list-fines?readerId={reader}")).await;
-    let loan_status = loans.first().and_then(|l| l.get("status").and_then(Value::as_str)).unwrap_or("").to_string();
+    // Each projection runs on its own, so the loan and the fine may show after the block.
+    let start = Instant::now();
+    let (loans, fines, loan_status) = loop {
+        let loans = all_rows(cx, &format!("circulation/list-loans?copyId={copy}")).await;
+        let fines = all_rows(cx, &format!("fines/list-fines?readerId={reader}")).await;
+        let loan_status = loans.first().and_then(|l| l.get("status").and_then(Value::as_str)).unwrap_or("").to_string();
+        if blocked.is_err() || (loan_status == "overdue" && !fines.is_empty()) || start.elapsed() > wait {
+            break (loans, fines, loan_status);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    };
     if let Err(status) = blocked {
         p.push(format!(
             "an overdue loan did not block its reader within 90 s: {} loans for the copy (status {loan_status:?}), {} fines for the reader, reader status {status:?}. Silent: {}",
@@ -1995,12 +2072,17 @@ async fn facets(cx: &Ctx<'_>) -> Result<Outcome> {
 
 // ---------------------------------------------------------------- readiness
 
-/// Boots the app and reads `/_dev/catalog` on a fresh connection every few milliseconds. Before
+/// Boots the app and reads `/health/ready` on a fresh connection every few milliseconds. Before
 /// the first 200 only a refused connection or a 503 is allowed; after it every request answers.
 async fn readiness(cx: &Ctx<'_>) -> Result<Outcome> {
     let mut problems = Vec::new();
     let mut info = Vec::new();
     let client = reqwest::Client::builder().pool_max_idle_per_host(0).timeout(Duration::from_secs(10)).build()?;
+    let no_route = client.get(format!("{}{}", cx.base, stack::READY)).send().await.is_ok_and(|r| r.status().as_u16() == 404);
+    let route = if no_route { stack::OLD_READY } else { stack::READY };
+    if no_route {
+        info.push(format!("the app has no {} (R9-8), so {route} is read as before", stack::READY));
+    }
     let cat = catalog(cx.api).await.ok();
     let list: Option<String> = cat.as_ref().and_then(|c| {
         c.get("contexts")?.as_array()?.iter().flat_map(|c| c.get("queries").and_then(Value::as_array).cloned().unwrap_or_default()).find(|q| q.get("kind").and_then(Value::as_str) == Some("list")).and_then(|q| q.get("path").and_then(Value::as_str).map(|p| p.trim_start_matches('/').to_string()))
@@ -2025,19 +2107,20 @@ async fn readiness(cx: &Ctx<'_>) -> Result<Outcome> {
     for pass in ["a cold boot (stores and app)", "a restart of the app's services"] {
         if pass.starts_with("a cold") {
             let _ = stack::down(cx.st, &[]);
+            stack::make_memory_dirs(cx.st)?;
             let st = cx.st;
             let project = st.project.clone();
             let dir = st.compose_dir.clone();
             // `up` runs beside the polling, so the first answers are seen as they come.
             let up = tokio::task::spawn_blocking(move || Command::new("docker").args(["compose", "-p", &project, "-f", "compose.bench.yaml", "up", "-d"]).current_dir(dir).output());
-            let r = watch_boot(cx, &client, list.as_deref(), create.as_ref(), pass, &mut problems, &mut info).await;
+            let r = watch_boot(cx, &client, route, (list.as_deref(), create.as_ref()), pass, &mut problems, &mut info).await;
             let _ = up.await;
             r?;
         } else {
             let ids = kill_app(cx.st)?;
             let ids2 = ids.clone();
             let up = tokio::task::spawn_blocking(move || start_containers(&ids2));
-            let r = watch_boot(cx, &client, list.as_deref(), create.as_ref(), pass, &mut problems, &mut info).await;
+            let r = watch_boot(cx, &client, route, (list.as_deref(), create.as_ref()), pass, &mut problems, &mut info).await;
             let _ = up.await;
             r?;
         }
@@ -2046,13 +2129,13 @@ async fn readiness(cx: &Ctx<'_>) -> Result<Outcome> {
     Ok(verdict(problems, info))
 }
 
-async fn watch_boot(cx: &Ctx<'_>, client: &reqwest::Client, list: Option<&str>, create: Option<&(String, Value)>, pass: &str, problems: &mut Vec<String>, info: &mut Vec<String>) -> Result<()> {
-    let url = format!("{}/_dev/catalog", cx.base);
+async fn watch_boot(cx: &Ctx<'_>, client: &reqwest::Client, route: &str, (list, create): (Option<&str>, Option<&(String, Value)>), pass: &str, problems: &mut Vec<String>, info: &mut Vec<String>) -> Result<()> {
+    let url = format!("{}{route}", cx.base);
     let start = Instant::now();
     let mut before: BTreeMap<String, usize> = BTreeMap::new();
     loop {
         if start.elapsed() >= cx.boot_timeout {
-            bail!("{pass}: /_dev/catalog never answered 200 within {} s", cx.boot_timeout.as_secs());
+            bail!("{pass}: {route} never answered 200 within {} s", cx.boot_timeout.as_secs());
         }
         match client.get(&url).send().await {
             Ok(r) if r.status().as_u16() == 200 => break,
@@ -2064,7 +2147,7 @@ async fn watch_boot(cx: &Ctx<'_>, client: &reqwest::Client, list: Option<&str>, 
     let ready_s = start.elapsed().as_secs_f64();
     for (status, n) in &before {
         if status != "no answer" && status != "503" {
-            problems.push(format!("{pass}: /_dev/catalog answered {status} {n} times before it was ready, the rule allows only 503 (or no answer)"));
+            problems.push(format!("{pass}: {route} answered {status} {n} times before it was ready, the rule allows only 503 (or no answer)"));
         }
     }
     // Right after the first 200: bursts on fresh connections, every one must be served.
@@ -2112,7 +2195,7 @@ async fn watch_boot(cx: &Ctx<'_>, client: &reqwest::Client, list: Option<&str>, 
     }
     if !failures.is_empty() {
         problems.push(format!(
-            "{pass}: in the 3 s after the first 200 from /_dev/catalog, {} of {sent} requests failed: {}. Ready was reported before every server process listened and could serve a command",
+            "{pass}: in the 3 s after the first 200 from {route}, {} of {sent} requests failed: {}. Ready was reported before every server process listened and could serve a command",
             failures.values().sum::<usize>(),
             failures.iter().map(|(k, v)| format!("{v} x {k}")).collect::<Vec<_>>().join(", ")
         ));
@@ -2165,6 +2248,22 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(count_mongo_refusals(&log, &["app.rm_readers".to_string()]), 2);
+    }
+
+    #[test]
+    fn a_refusal_has_the_time_of_the_store_and_not_of_a_late_log() {
+        let mongo = RowPoison::Mongo { svc: "readstore".into(), rels: vec!["app.rm_titles".into()] };
+        let log = [
+            r#"2026-12-07T19:53:22.840512345Z {"c":"WRITE","msg":"Slow query","attr":{"type":"update","ns":"app.rm_titles","errCode":121,"durationMillis":1162}}"#,
+            r#"2026-12-07T19:53:24.300000000Z {"t":{"$date":"2026-12-07T20:53:22.841+01:00"},"c":"COMMAND","msg":"Slow query","attr":{"command":{"update":"rm_titles"},"durationMillis":1163}}"#,
+            r#"2026-12-07T19:53:23.000000000Z {"c":"COMMAND","msg":"Slow query","attr":{"command":{"update":"rm_readers"},"durationMillis":1163}}"#,
+        ]
+        .join("\n");
+        let times: Vec<String> = mongo.times_in(&log).unwrap().iter().map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).collect();
+        assert_eq!(times, ["2026-12-07T19:53:22.841Z"]);
+        let pg = RowPoison::Pg { pg: Pg { svc: "db".into(), user: "app".into(), db: "app".into() }, rels: vec!["public.rm_titles".into()] };
+        let log = "2026-12-07T19:53:24.450000000Z 2026-12-07 19:53:24.449 UTC [80] LOG:  ct-poison-fail ct-crash-1 rm_titles (a)\n2026-12-07T19:53:24.451000000Z 2026-12-07 19:53:24.450 UTC [80] ERROR:  ct-poison: row refused by the contract test";
+        assert_eq!(pg.times_in(log).unwrap().len(), 1);
     }
 
     #[test]

@@ -55,6 +55,12 @@ pub struct AppCfg {
     pub model: String,
     #[serde(default)]
     pub wiring: Option<String>,
+    /// The BPMN file the model was mapped from, next to the model as `authoring/`.
+    #[serde(default)]
+    pub authoring: Option<String>,
+    /// Only `conform` uses the app: it has a C4 scenario and no workload.
+    #[serde(default)]
+    pub conform_only: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]

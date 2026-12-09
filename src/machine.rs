@@ -24,6 +24,101 @@ pub struct Machine {
     pub running_containers: u64,
     pub verdict: String,
     pub verdict_reasons: String,
+    #[serde(default)]
+    pub power: Power,
+}
+
+/// What sets the speed of the cores. Empty where the machine does not say.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Power {
+    /// "mains", "battery", or "unknown" on a machine without either entry.
+    pub source: String,
+    pub governor: String,
+    pub energy_preference: String,
+    pub platform_profile: String,
+}
+
+impl std::fmt::Display for Power {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let or = |s: &str| if s.is_empty() { "unknown".to_string() } else { s.to_string() };
+        write!(f, "{}, platform profile {}, governor {}, energy preference {}", or(&self.source), or(&self.platform_profile), or(&self.governor), or(&self.energy_preference))
+    }
+}
+
+pub fn power() -> Power {
+    power_in(std::path::Path::new("/sys"))
+}
+
+fn power_in(sys: &std::path::Path) -> Power {
+    let get = |p: &str| read(&sys.join(p).to_string_lossy()).trim().to_string();
+    let (mut battery, mut supply, mut online) = (false, false, false);
+    for e in std::fs::read_dir(sys.join("class/power_supply")).into_iter().flatten().flatten() {
+        let of = |f: &str| read(&e.path().join(f).to_string_lossy()).trim().to_string();
+        if of("scope") == "Device" {
+            continue; // the battery of a mouse or keyboard
+        }
+        if of("type") == "Battery" {
+            battery = true;
+        } else {
+            supply = true;
+            online |= of("online") == "1";
+        }
+    }
+    let source = if online { "mains" } else if battery { "battery" } else if supply { "unknown" } else { "mains" };
+    Power {
+        source: source.into(),
+        governor: get("devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        energy_preference: get("devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+        platform_profile: get("firmware/acpi/platform_profile"),
+    }
+}
+
+/// Notes the power state at the start and every change of it until `finish`.
+pub struct PowerWatch {
+    notes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PowerWatch {
+    pub fn start() -> PowerWatch {
+        PowerWatch::start_with(power, std::time::Duration::from_secs(5))
+    }
+
+    fn start_with(look: impl Fn() -> Power + Send + 'static, every: std::time::Duration) -> PowerWatch {
+        let w = PowerWatch { notes: Default::default(), stop: Default::default() };
+        let (notes, stop) = (w.notes.clone(), w.stop.clone());
+        let mut last = look();
+        let say = move |text: String| {
+            eprintln!("  warning: {text}");
+            notes.lock().unwrap().push(text);
+        };
+        if last.source == "battery" {
+            say(format!("the machine runs on battery ({last})"));
+        }
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(every);
+                let now = look();
+                if now != last {
+                    say(format!("{} the power state changed from {last} to {now}", chrono::Local::now().format("%H:%M:%S")));
+                    last = now;
+                }
+            }
+        });
+        w
+    }
+
+    /// Why the speeds of the run do not compare with others; empty for a run on steady mains power.
+    pub fn finish(&self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.notes.lock().unwrap().clone()
+    }
+}
+
+impl Drop for PowerWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn read(path: &str) -> String {
@@ -191,6 +286,7 @@ pub fn snapshot() -> Machine {
         running_containers: containers,
         verdict,
         verdict_reasons: reasons,
+        power: power(),
     }
 }
 
@@ -201,6 +297,46 @@ pub fn plain_dashes(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{power_in, Power, PowerWatch};
+    use std::time::Duration;
+
+    #[test]
+    fn the_power_source_is_the_battery_only_when_no_supply_is_online() {
+        let sys = std::env::temp_dir().join(format!("esdm-bench-power-{}", std::process::id()));
+        let put = |p: &str, v: &str| {
+            std::fs::create_dir_all(sys.join(p).parent().unwrap()).unwrap();
+            std::fs::write(sys.join(p), format!("{v}\n")).unwrap();
+        };
+        assert_eq!(power_in(&sys).source, "mains", "a machine without a battery");
+        put("class/power_supply/BAT0/type", "Battery");
+        put("class/power_supply/AC0/type", "Mains");
+        put("class/power_supply/AC0/online", "0");
+        put("class/power_supply/usb/type", "USB");
+        put("class/power_supply/usb/online", "0");
+        put("firmware/acpi/platform_profile", "low-power");
+        put("devices/system/cpu/cpu0/cpufreq/scaling_governor", "powersave");
+        let p = power_in(&sys);
+        assert_eq!((p.source.as_str(), p.platform_profile.as_str(), p.governor.as_str()), ("battery", "low-power", "powersave"));
+        put("class/power_supply/usb/online", "1");
+        assert_eq!(power_in(&sys).source, "mains", "a laptop charged over USB");
+        std::fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn the_watch_reports_a_battery_at_the_start_and_every_change() {
+        let on = |s: &str| Power { source: s.into(), ..Default::default() };
+        let steady = PowerWatch::start_with(move || on("mains"), Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(steady.finish().is_empty());
+        let t0 = std::time::Instant::now();
+        let w = PowerWatch::start_with(move || on(if t0.elapsed() < Duration::from_millis(100) { "battery" } else { "mains" }), Duration::from_millis(5));
+        while w.notes.lock().unwrap().len() < 2 && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let notes = w.finish();
+        assert!(notes.len() == 2 && notes[0].contains("runs on battery") && notes[1].contains("from battery") && notes[1].contains("to mains"), "{notes:?}");
+    }
+
     #[test]
     fn dashes_become_hyphens() {
         assert_eq!(super::plain_dashes("running \u{2014} serialize, 1\u{2013}2"), "running - serialize, 1 - 2");

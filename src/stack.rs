@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// The readiness route of the contract, and what an app of before R9 is asked instead.
+pub const READY: &str = "/health/ready";
+pub const OLD_READY: &str = "/_dev/catalog";
+
 pub struct Stack {
     pub dir: PathBuf,
     pub compose_dir: PathBuf,
@@ -91,6 +95,9 @@ pub fn prepare_as(cfg: &Config, app: &str, target: &str, source: Source, prefix:
             if let Some(w) = &a.wiring {
                 copy_tree(&ws.join(w), &dir.join("external-systems"), &[])?;
             }
+            if let Some(b) = &a.authoring {
+                copy_tree(&ws.join(b), &dir.join("authoring"), &[])?;
+            }
             let package = app.replace('-', "");
             let mut yaml = format!("target: {}\nmodel: model\nout: generated\noptions:\n  appName: {app}\n", t.generator);
             for (k, v) in &t.options {
@@ -140,8 +147,14 @@ pub fn wiring_env(cfg: &Config, app: &str, mock_base: &str) -> Result<BTreeMap<S
     let mut env = BTreeMap::new();
     let Some(w) = &cfg.app(app)?.wiring else { return Ok(env) };
     let dir = cfg.workspace().join(w);
+    if !dir.is_dir() {
+        bail!("the wiring of {app} is not at {}: without it the app would call the real providers", dir.display());
+    }
     for (sub, inbound) in [("outbound", false), ("inbound", true)] {
-        let Ok(rd) = std::fs::read_dir(dir.join(sub)) else { continue };
+        if !dir.join(sub).exists() {
+            continue;
+        }
+        let rd = std::fs::read_dir(dir.join(sub))?;
         let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         files.sort();
         for f in files {
@@ -156,6 +169,9 @@ pub fn wiring_env(cfg: &Config, app: &str, mock_base: &str) -> Result<BTreeMap<S
                     }
                 }
             } else {
+                if system.is_empty() {
+                    bail!("{} names no system, so its base URL cannot point at the mock", f.display());
+                }
                 let url = format!("{mock_base}/{system}");
                 env.insert(format!("{}_BASE_URL", system.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_")), url.clone());
                 if let Some(b) = doc.get("base-url").and_then(Value::as_str) {
@@ -209,40 +225,134 @@ pub fn process_shape(stack: &Stack) -> String {
         .join(" + ")
 }
 
+/// The app's compose file as `docker compose up` reads it, with an override file beside it when there is one.
+/// Docker itself merges the two: only it knows how lists, ports and volumes come together.
+pub fn read_compose(dir: &Path) -> Result<Value> {
+    let overridden = ["compose.override.yaml", "compose.override.yml"].iter().any(|f| dir.join(f).is_file());
+    let text = if overridden {
+        let out = Command::new("docker").args(["compose", "config", "--no-interpolate", "--no-normalize", "--no-path-resolution"]).env_remove("COMPOSE_FILE").current_dir(dir).output().context("docker compose config")?;
+        if !out.status.success() {
+            bail!("docker compose config in {} failed:\n{}", dir.display(), tail(&String::from_utf8_lossy(&out.stderr), 20));
+        }
+        out.stdout
+    } else {
+        std::fs::read(dir.join("compose.yaml")).with_context(|| dir.join("compose.yaml").display().to_string())?
+    };
+    let mut doc: Value = serde_yaml::from_slice(&text)?;
+    for svc in doc.get_mut("services").and_then(Value::as_mapping_mut).into_iter().flat_map(|m| m.values_mut()).filter_map(Value::as_mapping_mut) {
+        if let Some(Value::Sequence(list)) = svc.get("environment") {
+            let map: Mapping = list.iter().filter_map(Value::as_str).map(|s| s.split_once('=').map(|(k, v)| (k.into(), v.into())).unwrap_or((s.into(), Value::Null))).collect();
+            svc.insert("environment".into(), Value::Mapping(map));
+        }
+    }
+    Ok(doc)
+}
+
+/// The port inside the container: `8080:3100`, `3100` or the long form with `target`.
+pub fn inner_port(port: &Value) -> Option<String> {
+    let number = |v: &Value| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string()));
+    let p = number(port.get("target").unwrap_or(port))?;
+    p.rsplit(':').next().map(String::from)
+}
+
+/// A reference with a default of its own (`${NAME:-local}`) as that default: the checks read the stores with it, and a
+/// variable of the shell that runs the bench changes nothing.
+fn with_default(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        let Some(end) = rest[at..].find('}').map(|e| at + e) else { break };
+        let (name, default) = rest[at + 2..end].split_once('-').unwrap_or((&rest[at + 2..end], ""));
+        let keep = default.is_empty() || default.contains('$') || name.trim_end_matches(':') == "COMPOSE_PROJECT_NAME";
+        out.push_str(&rest[..at]);
+        out.push_str(if keep { &rest[at..=end] } else { default });
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+fn fill_defaults(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = with_default(s),
+        Value::Sequence(l) => l.iter_mut().for_each(fill_defaults),
+        Value::Mapping(m) => m.values_mut().for_each(fill_defaults),
+        _ => {}
+    }
+}
+
+/// `--stores-in-memory`: the named volumes of every stack of this process are folders of /dev/shm.
+static STORES_IN_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MEMORY: &str = "/dev/shm/esdm-bench";
+
+pub fn keep_stores_in_memory(on: bool) {
+    STORES_IN_MEMORY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn stores_in_memory() -> bool {
+    STORES_IN_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn memory_dir(project: &str) -> PathBuf {
+    Path::new(MEMORY).join(project)
+}
+
+/// Folders, not tmpfs volumes: a tmpfs is empty again once the store was stopped and started.
+fn volumes_in_memory(doc: &mut Value, project: &str) {
+    for (name, v) in doc.get_mut("volumes").and_then(Value::as_mapping_mut).into_iter().flatten() {
+        let device = memory_dir(project).join(name.as_str().unwrap_or("volume")).display().to_string();
+        *v = serde_json::from_value(serde_json::json!({ "driver": "local", "driver_opts": { "type": "none", "o": "bind", "device": device } })).expect("a mapping");
+    }
+}
+
+fn bench_file(dir: &Path) -> Option<Value> {
+    serde_yaml::from_slice(&std::fs::read(dir.join("compose.bench.yaml")).ok()?).ok()
+}
+
+/// The folders have to be there before compose starts a store, and `down` takes them away.
+pub fn make_memory_dirs(stack: &Stack) -> Result<()> {
+    let Some(doc) = bench_file(&stack.compose_dir) else { return Ok(()) };
+    for v in doc.get("volumes").and_then(Value::as_mapping).into_iter().flat_map(|m| m.values()) {
+        if let Some(d) = v["driver_opts"]["device"].as_str().filter(|d| d.starts_with(MEMORY)) {
+            std::fs::create_dir_all(d).with_context(|| format!("make {d}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The files belong to the users of the stores, so a container of one of the stack's own images removes them.
+fn remove_memory_dir(project: &str, dir: &Path) {
+    let memory = memory_dir(project);
+    if !memory.is_dir() || std::fs::remove_dir_all(&memory).is_ok() {
+        return;
+    }
+    let doc = bench_file(dir).unwrap_or(Value::Null);
+    let images: Vec<&str> = doc["services"].as_mapping().into_iter().flat_map(|m| m.values()).filter(|s| s.get("build").is_none()).filter_map(|s| s["image"].as_str()).collect();
+    for image in images.iter().copied().filter(|i| i.contains("mongo") || i.contains("postgres")) {
+        let _ = Command::new("docker").args(["run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "find", "-v", &format!("{}:/gone", memory.display()), image, "/gone", "-mindepth", "1", "-delete"]).output();
+        if std::fs::remove_dir_all(&memory).is_ok() {
+            return;
+        }
+    }
+    eprintln!("  {} could not be removed", memory.display());
+}
+
 /// Writes compose.bench.yaml: only `api` published (on 127.0.0.1), wiring env on every app service.
 pub fn write_compose(stack: &Stack, api_port: u16, env: &BTreeMap<String, String>) -> Result<()> {
-    let src = std::fs::read(stack.compose_dir.join("compose.yaml"))?;
-    let mut doc: Value = serde_yaml::from_slice(&src)?;
+    let mut doc = read_compose(&stack.compose_dir)?;
     let own = app_services(&doc);
     let services = doc.get_mut("services").and_then(Value::as_mapping_mut).ok_or_else(|| anyhow!("compose.yaml has no services"))?;
     for (name, svc) in services.iter_mut() {
         let name = name.as_str().unwrap_or("");
+        fill_defaults(svc);
         let Some(svc) = svc.as_mapping_mut() else { continue };
         if name == "api" {
-            let internal = svc
-                .get("ports")
-                .and_then(Value::as_sequence)
-                .and_then(|p| p.first())
-                .and_then(|p| p.as_str().map(String::from).or_else(|| p.as_u64().map(|n| n.to_string())))
-                .and_then(|p| p.rsplit(':').next().map(String::from))
-                .unwrap_or_else(|| "8080".into());
+            let internal = svc.get("ports").and_then(Value::as_sequence).and_then(|p| p.first()).and_then(inner_port).unwrap_or_else(|| "8080".into());
             svc.insert("ports".into(), Value::Sequence(vec![Value::String(format!("127.0.0.1:{api_port}:{internal}"))]));
         } else {
             svc.remove("ports");
         }
         if !env.is_empty() && own.iter().any(|o| o == name) {
-            let mut merged = Mapping::new();
-            match svc.get("environment") {
-                Some(Value::Mapping(m)) => merged = m.clone(),
-                Some(Value::Sequence(list)) => {
-                    for item in list {
-                        if let Some((k, v)) = item.as_str().and_then(|s| s.split_once('=')) {
-                            merged.insert(k.into(), v.into());
-                        }
-                    }
-                }
-                _ => {}
-            }
+            let mut merged = svc.get("environment").and_then(Value::as_mapping).cloned().unwrap_or_default();
             for (k, v) in env {
                 merged.insert(k.clone().into(), v.clone().into());
             }
@@ -251,6 +361,13 @@ pub fn write_compose(stack: &Stack, api_port: u16, env: &BTreeMap<String, String
             hosts.push("host.docker.internal:host-gateway".into());
             svc.insert("extra_hosts".into(), Value::Sequence(hosts));
         }
+        let unset: Vec<&str> = svc.get("environment").and_then(Value::as_mapping).into_iter().flat_map(|m| m.keys()).filter_map(Value::as_str).filter(|k| k.ends_with("_BASE_URL") && !env.contains_key(*k)).collect();
+        if !unset.is_empty() {
+            bail!("{name} has {} and the bench does not point it at its mock: the app could call a real provider, so it is not started (is `wiring` set in bench.yaml?)", unset.join(", "));
+        }
+    }
+    if stores_in_memory() {
+        volumes_in_memory(&mut doc, &stack.project);
     }
     std::fs::write(stack.compose_dir.join("compose.bench.yaml"), serde_yaml::to_string(&doc)?)?;
     track(stack);
@@ -258,6 +375,9 @@ pub fn write_compose(stack: &Stack, api_port: u16, env: &BTreeMap<String, String
 }
 
 pub fn compose(stack: &Stack, args: &[&str], niced: bool) -> Result<String> {
+    if args.first() == Some(&"up") {
+        make_memory_dirs(stack)?;
+    }
     let mut cmd = if niced {
         let mut c = Command::new("nice");
         c.args(["-n", "19", "docker"]);
@@ -272,7 +392,8 @@ pub fn compose(stack: &Stack, args: &[&str], niced: bool) -> Result<String> {
     let out = cmd.output().context("docker compose")?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {
-        bail!("docker compose {} failed:\n{}", args.join(" "), tail(&text, 60));
+        let reason = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output");
+        bail!("docker compose {} failed: {}\n{}", args.join(" "), reason.trim(), tail(&text, 60));
     }
     Ok(text)
 }
@@ -307,6 +428,9 @@ fn down_project(project: &str, dir: &Path, extra: &[&str]) -> Result<String> {
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     for v in anon {
         let _ = Command::new("docker").args(["volume", "rm", &v]).output();
+    }
+    if out.status.success() {
+        remove_memory_dir(project, dir);
     }
     LIVE.lock().unwrap().retain(|(p, _)| p != project);
     if !out.status.success() {
@@ -396,16 +520,137 @@ pub async fn wait_worker_alive(stack: &Stack, timeout: Duration) -> Result<Optio
     bail!("worker not alive within {}s (ops status --alive: {last})", timeout.as_secs())
 }
 
-/// Polls `GET /_dev/catalog` until 200: the C4 readiness signal.
+/// Waits until the app says that it is ready. An app that has no such route is asked for its catalog, as before R9.
 pub async fn wait_ready(client: &reqwest::Client, base: &str, timeout: Duration) -> Result<Duration> {
     let start = Instant::now();
+    let mut path = READY;
     while start.elapsed() < timeout {
-        if let Ok(r) = client.get(format!("{base}/_dev/catalog")).timeout(Duration::from_secs(5)).send().await {
-            if r.status().as_u16() == 200 {
-                return Ok(start.elapsed());
+        if let Ok(r) = client.get(format!("{base}{path}")).timeout(Duration::from_secs(5)).send().await {
+            match r.status().as_u16() {
+                200 => return Ok(start.elapsed()),
+                404 if path == READY => {
+                    println!("  {READY} answers 404: this app has no readiness route (blueprint R9-8), the bench waits for {OLD_READY} instead");
+                    path = OLD_READY;
+                    continue;
+                }
+                _ => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    bail!("api not ready within {}s", timeout.as_secs())
+    bail!("api not ready within {}s (GET {path})", timeout.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::Router;
+
+    async fn serve(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn readiness_is_the_route_of_the_contract_and_the_catalog_only_without_it() {
+        let (client, short) = (reqwest::Client::new(), Duration::from_millis(600));
+        let catalog = || Router::new().route(OLD_READY, get(|| async { "{}" }));
+        assert!(wait_ready(&client, &serve(catalog().route(READY, get(|| async { "{}" }))).await, short).await.is_ok());
+        assert!(wait_ready(&client, &serve(catalog()).await, short).await.is_ok());
+        // The catalog answers, but the app says it is still starting.
+        let starting = serve(catalog().route(READY, get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))).await;
+        assert!(wait_ready(&client, &starting, short).await.is_err());
+    }
+
+    #[test]
+    fn the_override_file_is_read_when_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("esdm-bench-compose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services:\n  api:\n    build: .\n    image: x\n    environment: { APP_ROLE: api, KEY: \"${KEY:-}\" }\n    ports: [\"8080:3100\"]\n").unwrap();
+        let st = Stack { dir: dir.clone(), compose_dir: dir.clone(), project: format!("compose-test-{}", std::process::id()), source: String::new() };
+        let written = |with: &BTreeMap<String, String>| {
+            write_compose(&st, 18160, with).unwrap();
+            let d: Value = serde_yaml::from_slice(&std::fs::read(dir.join("compose.bench.yaml")).unwrap()).unwrap();
+            LIVE.lock().unwrap().retain(|(p, _)| *p != st.project);
+            d["services"]["api"].clone()
+        };
+        let set = BTreeMap::from([("KEY".to_string(), "k".to_string())]);
+        assert!(!serde_yaml::to_string(&written(&set)).unwrap().contains("DEV_CONSOLE"));
+        std::fs::write(dir.join("compose.override.yaml"), "services:\n  api:\n    environment:\n      DEV_CONSOLE: \"true\"\n").unwrap();
+        let api = written(&set);
+        assert_eq!(api["environment"]["DEV_CONSOLE"].as_str(), Some("true"));
+        assert_eq!((api["environment"]["APP_ROLE"].as_str(), api["environment"]["KEY"].as_str()), (Some("api"), Some("k")));
+        assert_eq!(api["ports"][0].as_str(), Some("127.0.0.1:18160:3100"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_local_secret_of_the_override_file_reaches_the_stack() {
+        let dir = std::env::temp_dir().join(format!("esdm-bench-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let deployed = "services:\n  eventstore:\n    image: postgres:16-alpine\n    environment: { POSTGRES_PASSWORD: \"${POSTGRES_PASSWORD:-}\" }\n    secrets: [eventstore]\n  \
+                        api:\n    build: .\n    image: \"${COMPOSE_PROJECT_NAME:-x}-app\"\n    environment: { URL: \"postgres://app:${POSTGRES_PASSWORD:-}@eventstore\" }\n    ports: [\"8080:3100\"]\n\
+                        secrets:\n  eventstore:\n    environment: POSTGRES_PASSWORD\n";
+        std::fs::write(dir.join("compose.yaml"), deployed).unwrap();
+        let st = Stack { dir: dir.clone(), compose_dir: dir.clone(), project: format!("secret-test-{}", std::process::id()), source: String::new() };
+        let written = |local: &str| -> Value {
+            std::fs::write(dir.join("compose.override.yaml"), local).unwrap();
+            write_compose(&st, 18160, &BTreeMap::new()).unwrap();
+            LIVE.lock().unwrap().retain(|(p, _)| *p != st.project);
+            serde_yaml::from_slice(&std::fs::read(dir.join("compose.bench.yaml")).unwrap()).unwrap()
+        };
+        let store = "    ports: [\"127.0.0.1:5433:5432\"]\n  api:\n    environment: { URL: \"postgres://app:${POSTGRES_PASSWORD:-local}@eventstore\" }\n    ports: !override [\"127.0.0.1:8080:3100\"]\n";
+        let d = written(&format!("services:\n  eventstore:\n    secrets: !reset []\n    environment: {{ POSTGRES_PASSWORD: local }}\n{store}"));
+        let s = &d["services"];
+        assert_eq!((s["eventstore"]["environment"]["POSTGRES_PASSWORD"].as_str(), s["api"]["environment"]["URL"].as_str()), (Some("local"), Some("postgres://app:local@eventstore")));
+        assert!(s["eventstore"].get("secrets").and_then(Value::as_sequence).is_none_or(|l| l.is_empty()));
+        assert!(s["eventstore"].get("ports").is_none());
+        assert_eq!(s["api"]["ports"], serde_yaml::from_str::<Value>("[\"127.0.0.1:18160:3100\"]").unwrap());
+        assert_eq!(s["api"]["image"].as_str(), Some("${COMPOSE_PROJECT_NAME:-x}-app"));
+        // The other way: the secret stays and the local file says where its value is.
+        std::fs::write(dir.join("local-secret"), "local").unwrap();
+        let d = written(&format!("services:\n  eventstore:\n    environment: {{ POSTGRES_PASSWORD: local }}\n{store}secrets:\n  eventstore: !override\n    file: ./local-secret\n"));
+        assert_eq!(d["secrets"]["eventstore"]["file"].as_str(), Some("./local-secret"));
+        assert!(d["secrets"]["eventstore"].get("environment").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn named_volumes_become_folders_in_memory() {
+        let mut d: Value = serde_yaml::from_str("services: {}\nvolumes:\n  eventstore-data:\n  readstore-data: {}\n").unwrap();
+        volumes_in_memory(&mut d, "p1");
+        let opts = |v: &str| d["volumes"][v]["driver_opts"].clone();
+        assert_eq!(opts("eventstore-data")["device"].as_str(), Some("/dev/shm/esdm-bench/p1/eventstore-data"));
+        assert_eq!((opts("readstore-data")["type"].as_str(), opts("readstore-data")["o"].as_str()), (Some("none"), Some("bind")));
+    }
+
+    #[test]
+    fn every_outbound_system_points_at_the_mock_or_the_app_is_not_started() {
+        let cfg = Config::load(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mock = "http://host.docker.internal:1";
+        let env = wiring_env(&cfg, "external-systems", mock).unwrap();
+        assert_eq!((env["POSTBOX_BASE_URL"].as_str(), env["PSP_BASE_URL"].as_str()), ("http://host.docker.internal:1/postbox", "http://host.docker.internal:1/psp"));
+        // A call whose key is empty is not sent.
+        for (app, keys) in [("external-systems", ["POSTBOX_API_KEY", "PSP_API_KEY", "PSP_WEBHOOK_SECRET"].as_slice()), ("library", &["MAILER_API_KEY", "PAYMENTS_WEBHOOK_SECRET"])] {
+            let env = wiring_env(&cfg, app, mock).unwrap();
+            assert!(keys.iter().all(|k| env.get(*k).is_some_and(|v| !v.is_empty())), "{app}: {env:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("esdm-bench-wiring-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services:\n  worker:\n    build: .\n    environment: { APP_ROLE: worker, POSTBOX_BASE_URL: \"${POSTBOX_BASE_URL:-}\" }\n").unwrap();
+        let st = Stack { dir: dir.clone(), compose_dir: dir.clone(), project: format!("wiring-test-{}", std::process::id()), source: String::new() };
+        let refused = write_compose(&st, 18160, &BTreeMap::new()).unwrap_err().to_string();
+        assert!(refused.contains("worker has POSTBOX_BASE_URL"), "{refused}");
+        assert!(!dir.join("compose.bench.yaml").exists());
+        write_compose(&st, 18160, &env).unwrap();
+        LIVE.lock().unwrap().retain(|(p, _)| *p != st.project);
+        let mut lost = cfg;
+        lost.apps.get_mut("external-systems").unwrap().wiring = Some("no/such/folder".into());
+        assert!(wiring_env(&lost, "external-systems", mock).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

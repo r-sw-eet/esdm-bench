@@ -301,12 +301,13 @@ dependencies = [
 
 [[package]]
 name = "esdm-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
  "clap",
+ "http-body",
  "reqwest",
  "serde",
  "serde_json",

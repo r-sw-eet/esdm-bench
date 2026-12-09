@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CheckResult {
     pub name: String,
     pub pass: bool,
@@ -108,6 +108,7 @@ pub async fn verify(api: &Api, checks: &[Check], mock: Option<&Shared>) -> Vec<C
             Check::Query { query, page_size, total, total_min, total_max, rows, optional_ids, exact, key, .. } => {
                 check_query(api, query, *page_size, (*total, *total_min, *total_max), rows, optional_ids, *exact, key).await
             }
+            Check::Never { query, page_size, field, values, why, .. } => check_never(api, query, *page_size, field, values, why).await,
             Check::Mock { .. } => mock_ok(c, mock),
             Check::Events { aggregates, unique_per_aggregate, .. } => check_events(api, aggregates, unique_per_aggregate).await,
         };
@@ -189,6 +190,24 @@ async fn check_query(api: &Api, query: &str, page_size: Option<u32>, totals: (Op
     }
 }
 
+async fn check_never(api: &Api, query: &str, page_size: u32, field: &str, values: &[String], why: &str) -> (bool, String) {
+    let Ok(values) = values.iter().map(|v| api.resolve_str(v)).collect::<Result<HashSet<_>, _>>() else {
+        return (false, format!("not every {field} was captured"));
+    };
+    match api.scan(query, page_size).await {
+        Ok((rows, _)) => never_ok(&rows, field, &values, why),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn never_ok(rows: &[Value], field: &str, values: &HashSet<String>, why: &str) -> (bool, String) {
+    let bad: Vec<&Value> = rows.iter().filter(|r| r[field].as_str().is_some_and(|v| values.contains(v))).collect();
+    match bad.first() {
+        None => (true, format!("{} rows read, none for the {} values of {field}", rows.len(), values.len())),
+        Some(r) => (false, format!("{} of {} rows must not exist: {why}; e.g. {r}", bad.len(), values.len())),
+    }
+}
+
 async fn check_events(api: &Api, aggregates: &[String], unique: &[String]) -> (bool, String) {
     let a = match api.get("_dev/events").await {
         Ok(a) if a.status == 200 => a,
@@ -228,6 +247,14 @@ mod tests {
     fn plain_arrays_compare_as_sets() {
         assert!(matches(&json!(["25.73", "28.41"]), &json!(["28.41", "25.73"])));
         assert!(!matches(&json!(["25.73"]), &json!(["25.73", "28.41"])));
+    }
+
+    #[test]
+    fn a_row_that_must_not_exist_fails_with_its_rule() {
+        let none = HashSet::from(["r2".to_string()]);
+        assert!(never_ok(&[json!({"requestId": "r1"})], "requestId", &none, "rule").0);
+        let (pass, why) = never_ok(&[json!({"requestId": "r1"}), json!({"requestId": "r2"})], "requestId", &none, "rule");
+        assert!(!pass && why.starts_with("1 of 1 rows must not exist: rule"));
     }
 
     #[test]
