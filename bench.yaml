@@ -108,6 +108,19 @@ targets:
     generator: rust-postgres
     generate: ["{repo}/target/debug/esdmgen", generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
     example: rust-postgres
+  # golang runs the generator from the repo's sources with `go -C`, so nothing is built or written inside that repo.
+  golang:
+    repo: esdm-2-golang
+    generator: golang-eventsourcingdb
+    env: { GOFLAGS: "-p=2" }
+    generate: ["{home}/go/bin/go", -C, "{repo}", run, ./cmd/esdmgen, generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: golang
+  golang-postgres:
+    repo: esdm-2-golang
+    generator: golang-postgres
+    env: { GOFLAGS: "-p=2" }
+    generate: ["{home}/go/bin/go", -C, "{repo}", run, ./cmd/esdmgen, generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: golang-postgres
 
 # Variants: a target's generator with other options, run and reported as a target of its own.
 # The python server option (gunicorn by default) is pending in the generator; do not boot these

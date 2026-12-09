@@ -1,11 +1,11 @@
-Part of the ESDM generator family (spec: https://github.com/r-sw-eet/esdm-extensions); Version: v0.2.0
+Part of the ESDM generator family (spec: https://github.com/r-sw-eet/esdm-extensions); Version: v0.3.0
 
 # esdm-bench
 
 Speed benchmark for the ESDM generator family: realistic workloads, one neutral client, every
 target end to end.
 
-Five generators (`esdm-2-{nimbus,symfony,python,opencqrs,rust}`) turn one ESDM model into apps that
+Six generators (`esdm-2-{nimbus,symfony,python,opencqrs,rust,golang}`) turn one ESDM model into apps that
 serve the same HTTP contract (the C4 suite in `esdm-extensions/conformance`). esdm-bench drives
 every target's app through that contract with the same deterministic workload and measures boot,
 writes, the backlog drain and projection rate, steady-state freshness, final catch-up, reads,
