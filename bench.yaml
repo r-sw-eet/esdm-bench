@@ -121,6 +121,19 @@ targets:
     env: { GOFLAGS: "-p=2" }
     generate: ["{home}/go/bin/go", -C, "{repo}", run, ./cmd/esdmgen, generate, "{appdir}", --target, "{generator}", --skip-lint]
     example: golang-postgres
+  # csharp runs the generator built in its repo (`dotnet build src/Esdmgen` there first), so nothing is written inside that repo.
+  csharp:
+    repo: esdm-2-csharp
+    generator: csharp-eventsourcingdb
+    env: { DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1" }
+    generate: ["{home}/.dotnet/dotnet", "{repo}/src/Esdmgen/bin/Debug/net10.0/esdmgen.dll", generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: csharp
+  csharp-postgres:
+    repo: esdm-2-csharp
+    generator: csharp-postgres
+    env: { DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1" }
+    generate: ["{home}/.dotnet/dotnet", "{repo}/src/Esdmgen/bin/Debug/net10.0/esdmgen.dll", generate, "{appdir}", --target, "{generator}", --skip-lint]
+    example: csharp-postgres
 
 # Variants: a target's generator with other options, run and reported as a target of its own.
 # The python server option (gunicorn by default) is pending in the generator; do not boot these
