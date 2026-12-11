@@ -449,9 +449,9 @@ mod tests {
     fn a_number_is_compared_by_its_json_text() {
         let record = |body: &str| Record { step: true, key: "k".into(), status: 200, body: serde_json::from_str(body).unwrap() };
         for (golden, got) in [("10", "10.0"), ("100", "1e2"), ("10", "\"10\"")] {
-            assert_eq!(compare(&[record(golden)], &[record(got)], &[], "nimbus").len(), 1, "{golden} against {got}");
+            assert_eq!(compare(&[record(golden)], &[record(got)], &[], "nimbus-esdb").len(), 1, "{golden} against {got}");
         }
-        assert!(compare(&[record("10")], &[record("10")], &[], "nimbus").is_empty());
+        assert!(compare(&[record("10")], &[record("10")], &[], "nimbus-esdb").is_empty());
     }
 
     #[test]

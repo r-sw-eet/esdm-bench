@@ -46,49 +46,49 @@ apps:
 # wiring as external-systems/. Placeholders: {repo} {appdir} {generator}. `example` names the
 # folder under <repo>/examples/<app>/generated/ that `--source example` copies instead.
 targets:
-  nimbus:
+  nimbus-esdb:
     repo: esdm-2-nimbus
     generator: nimbus-eventsourcingdb
     generate: [deno, run, --allow-read, --allow-write, --allow-env, --allow-run, "{repo}/src/main.ts", generate, "{appdir}", --target, "{generator}", --skip-lint]
-    example: nimbus
+    example: nimbus-esdb
   nimbus-postgres:
     repo: esdm-2-nimbus
     generator: nimbus-postgres
     generate: [deno, run, --allow-read, --allow-write, --allow-env, --allow-run, "{repo}/src/main.ts", generate, "{appdir}", --target, "{generator}", --skip-lint]
     example: nimbus-postgres
-  symfony:
+  symfony-postgres:
     repo: esdm-2-symfony
     generator: symfony-patchlevel-postgres
     options: { namespace: App }
     generate: [php, "{repo}/bin/esdmgen", generate, "{appdir}", --target, "{generator}", --skip-lint]
-    example: symfony
+    example: symfony-postgres
   symfony-esdb:
     repo: esdm-2-symfony
     generator: symfony-eventsourcingdb
     options: { namespace: App }
     generate: [php, "{repo}/bin/esdmgen", generate, "{appdir}", --target, "{generator}", --skip-lint]
     example: symfony-esdb
-  python:
+  python-postgres:
     repo: esdm-2-python
     generator: django-eventsourcing-postgres
     env: { PYTHONPATH: "{repo}/src", PYTHONDONTWRITEBYTECODE: "1" }
     generate: [python3, -m, esdm2python.cli, generate, "{appdir}", -t, "{generator}", -o, generated]
-    example: python
+    example: python-postgres
   python-esdb:
     repo: esdm-2-python
     generator: django-eventsourcingdb
     env: { PYTHONPATH: "{repo}/src", PYTHONDONTWRITEBYTECODE: "1" }
     generate: [python3, -m, esdm2python.cli, generate, "{appdir}", -t, "{generator}", -o, generated]
     example: python-esdb
-  # opencqrs = the opencqrs-eventsourcingdb adapter. The generator runs from the repo's compiled
+  # opencqrs-esdb = the opencqrs-eventsourcingdb adapter. The generator runs from the repo's compiled
   # classes, so nothing is built or written inside that repo.
-  opencqrs:
+  opencqrs-esdb:
     repo: esdm-2-opencqrs
     generator: opencqrs-eventsourcingdb
     options: { basePackage: "app.{app_package}" }
     env: { JAVA_HOME: "{home}/.jdks/jdk-21.0.12+8" }
     generate: ["{home}/.jdks/jdk-21.0.12+8/bin/java", -cp, "{repo}/build/classes/java/main:{repo}/build/resources/main:{repo}/build/install/esdm-2-opencqrs/lib/*", io.github.rsweet.esdm2opencqrs.Main, generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
-    example: opencqrs
+    example: opencqrs-esdb
     m2_overlay: true
   opencqrs-postgres:
     repo: esdm-2-opencqrs
@@ -98,36 +98,36 @@ targets:
     generate: ["{home}/.jdks/jdk-21.0.12+8/bin/java", -cp, "{repo}/build/classes/java/main:{repo}/build/resources/main:{repo}/build/install/esdm-2-opencqrs/lib/*", io.github.rsweet.esdm2opencqrs.Main, generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
     example: opencqrs-postgres
     m2_overlay: true
-  rust:
+  rust-esdb:
     repo: esdm-2-rust
     generator: rust-eventsourcingdb
     generate: ["{repo}/target/debug/esdmgen", generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
-    example: rust
+    example: rust-esdb
   rust-postgres:
     repo: esdm-2-rust
     generator: rust-postgres
     generate: ["{repo}/target/debug/esdmgen", generate, "{appdir}", -t, "{generator}", -o, generated, --skip-lint]
     example: rust-postgres
-  # golang runs the generator from the repo's sources with `go -C`, so nothing is built or written inside that repo.
-  golang:
+  # golang-esdb runs the generator from the repo's sources with `go -C`, so nothing is built or written inside that repo.
+  golang-esdb:
     repo: esdm-2-golang
     generator: golang-eventsourcingdb
     env: { GOFLAGS: "-p=2" }
     generate: ["{home}/go/bin/go", -C, "{repo}", run, ./cmd/esdmgen, generate, "{appdir}", --target, "{generator}", --skip-lint]
-    example: golang
+    example: golang-esdb
   golang-postgres:
     repo: esdm-2-golang
     generator: golang-postgres
     env: { GOFLAGS: "-p=2" }
     generate: ["{home}/go/bin/go", -C, "{repo}", run, ./cmd/esdmgen, generate, "{appdir}", --target, "{generator}", --skip-lint]
     example: golang-postgres
-  # csharp runs the generator built in its repo (`dotnet build src/Esdmgen` there first), so nothing is written inside that repo.
-  csharp:
+  # csharp-esdb runs the generator built in its repo (`dotnet build src/Esdmgen` there first), so nothing is written inside that repo.
+  csharp-esdb:
     repo: esdm-2-csharp
     generator: csharp-eventsourcingdb
     env: { DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1" }
     generate: ["{home}/.dotnet/dotnet", "{repo}/src/Esdmgen/bin/Debug/net10.0/esdmgen.dll", generate, "{appdir}", --target, "{generator}", --skip-lint]
-    example: csharp
+    example: csharp-esdb
   csharp-postgres:
     repo: esdm-2-csharp
     generator: csharp-postgres
@@ -139,8 +139,8 @@ targets:
 # The python server option (gunicorn by default) is pending in the generator; do not boot these
 # until it has landed.
 variants:
-  "python+granian":
-    base: python
+  "python-postgres+granian":
+    base: python-postgres
     options: { server: granian }
   "python-esdb+granian":
     base: python-esdb

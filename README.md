@@ -36,7 +36,7 @@ missing workload on the fly.
 ## Run one target
 
 ```sh
-./target/release/esdm-bench run --app directory --target python --scale 0.1
+./target/release/esdm-bench run --app directory --target python-postgres --scale 0.1
 ```
 
 Before every Docker build a run needs 20 GB free on `/`; a busy box (THROTTLE) builds niced, one
@@ -78,7 +78,7 @@ that the bench does not set, the app is not started.
 
 ```sh
 ./target/release/esdm-bench matrix --apps all --targets all --repeats 3
-./target/release/esdm-bench matrix --apps todo,search --targets symfony,python,opencqrs --repeats 3 --label nightly
+./target/release/esdm-bench matrix --apps todo,search --targets symfony-postgres,python-postgres,opencqrs-esdb --repeats 3 --label nightly
 ```
 
 `--skip-failed-from <label>` records every app x target that failed in that earlier run set
@@ -89,7 +89,7 @@ comes early (the default `app-major` keeps a pair's repeats together).
 
 `variants:` in `bench.yaml` adds a target that is another target's generator with other
 options (merged over the base's `options` and `env`), run and reported as a target of its own:
-`python+granian` is `python` generated with `server: granian`. `--targets all` includes them.
+`python-postgres+granian` is `python-postgres` generated with `server: granian`. `--targets all` includes them.
 
 `known_issues:` in `bench.yaml` lists generator bugs seen in runs (app, target, note). The bench
 copies the note into each matching result and shows it in the report; it never works around one.
@@ -272,8 +272,8 @@ repo has one entry point, `scripts/conformance-full.sh`, that runs C4 and then t
 
 ```sh
 ./target/release/esdm-bench conform --target nimbus-postgres                     # directory, library, search, external-systems
-./target/release/esdm-bench conform --target python --app library --checks concurrency
-./target/release/esdm-bench conform --target nimbus --app external-systems --checks duplicate-create,health,restart
+./target/release/esdm-bench conform --target python-postgres --app library --checks concurrency
+./target/release/esdm-bench conform --target nimbus-esdb --app external-systems --checks duplicate-create,health,restart
 ```
 
 Exit code 0 when every selected check ran and passed, 1 when one failed, 2 when a stack could not be
@@ -320,9 +320,9 @@ never touch `run` or `matrix`, so nothing the speed bench measures changes.
 
 ```sh
 ./target/release/esdm-bench conform --target rust-postgres --app library --checks contract
-./target/release/esdm-bench conform --target python --app library --checks halt-counting,pm-outbox
-./target/release/esdm-bench conform --target nimbus --app search --checks facets
-./target/release/esdm-bench conform --target symfony --app library --checks contract --stack-prefix ctest --port 18880 --mock-port 18889
+./target/release/esdm-bench conform --target python-postgres --app library --checks halt-counting,pm-outbox
+./target/release/esdm-bench conform --target nimbus-esdb --app search --checks facets
+./target/release/esdm-bench conform --target symfony-postgres --app library --checks contract --stack-prefix ctest --port 18880 --mock-port 18889
 ```
 
 Every check needs `--app library` (a policy, a process manager, a searched read model), except
@@ -430,10 +430,10 @@ tests all ten generated apps from outside. The entry in the catalog says what is
 expected; a check tests that and nothing more, and reports what it expected and what it saw.
 
 ```sh
-./target/release/esdm-bench conform --target python --checks catalog                      # every core ID on the apps it needs
-./target/release/esdm-bench conform --target python --checks P1002-2.third-failure-halts  # one ID; its app follows from the ID
-./target/release/esdm-bench conform --target python --checks catalog --proposal 0007,0008
-./target/release/esdm-bench conform --target python --checks catalog --tier core,full     # also the long races of tier full
+./target/release/esdm-bench conform --target python-postgres --checks catalog                      # every core ID on the apps it needs
+./target/release/esdm-bench conform --target python-postgres --checks P1002-2.third-failure-halts  # one ID; its app follows from the ID
+./target/release/esdm-bench conform --target python-postgres --checks catalog --proposal 0007,0008
+./target/release/esdm-bench conform --target python-postgres --checks catalog --tier core,full     # also the long races of tier full
 python3 ../esdm-extensions/conformance/blueprint_tests.py check . --level blackbox        # every ID has a marker
 ```
 
